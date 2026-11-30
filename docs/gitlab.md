@@ -29,16 +29,20 @@ or scope setup — the distribution ships with a built-in MUGS application.
 Optionally set **Allowed repositories** under **Advanced options** to pin MUGS
 to a single project such as `group/project`.
 
-**Self-hosted GitLab — one paste.** Create a **non-confidential** OAuth
-application on your instance (Group/Instance Applications; admin for
-instance-wide) with:
-- **Redirect URI:** `http://127.0.0.1:47291/callback`
-- **Scopes:** `read_api`, `write_repository`, `read_user`
+**Self-hosted GitLab — guided once-per-instance setup.** An OAuth application
+cannot span instances, so **each GitLab instance needs the MUGS application
+created once** (by any account, or an admin for instance-wide) — never per
+user, per vault, or per device. Select **Sign in with GitLab (OAuth)** and
+MUGS shows a guided checklist: a direct link to your instance's Applications
+page, copy buttons for the **Redirect URI** (`http://127.0.0.1:47291/callback`)
+and the **scopes** (`read_api`, `write_repository`, `read_user`), then a field
+for the **Application ID**. Paste it, press **Sign in with GitLab**, and every
+teammate on that instance signs in with one button afterwards.
 
-Then choose **Sign in with GitLab (OAuth)** in MUGS, paste the **Application
-ID (Client ID)** once, and press **Sign in with GitLab**. (Instance
-administrators can instead build the plugin with `MUGS_GITLAB_CLIENT_ID` set,
-which bakes the ID in and makes it a one-button flow for the whole instance.)
+Distribution maintainers can skip the paste entirely by building the plugin
+with `MUGS_GITLAB_CLIENT_ID` set (a GitHub Actions secret — the ID never lives
+in the repository source). An OAuth Application ID is public by design (the
+PKCE flow carries no client secret), so injecting it at build time is safe.
 
 If an OAuth grant is ever revoked or the vault is opened on a second device,
 click **Reconnect with GitLab** on the existing account card to refresh the

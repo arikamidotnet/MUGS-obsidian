@@ -840,6 +840,31 @@ describe("GitLab OAuth & token repair UI", () => {
     expect(text).toContain("Create token in GitLab ↗");
   });
 
+  it("shows the guided OAuth setup checklist when OAuth mode is selected without a built-in client ID", async () => {
+    // No built-in ID (test bundles never define one): selecting OAuth mode shows
+    // the guided once-per-instance checklist instead of a bare field.
+    const tab = new MugsSettingTab(makePlugin());
+    tab.display();
+    await flush();
+    // The auth-mode group has two radios: [token, oauth] — pick the OAuth one.
+    const authRadios = (tab.containerEl.querySelectorAll('input[type="radio"]') as unknown as any[])
+      .filter((r) => r.name === "mugs-gitlab-auth-mode");
+    expect(authRadios.length).toBe(2);
+    const oauthRadio = authRadios[1];
+    oauthRadio.checked = true;
+    oauthRadio.handlers.change[0]({ target: oauthRadio });
+    await flush();
+
+    const text = collectText(tab.containerEl);
+    expect(text).toContain("First time on this GitLab instance?");
+    expect(text).toContain("Copy URI");
+    expect(text).toContain("Copy scopes");
+    expect(text).toContain("Application ID (Client ID)");
+    expect(text).toContain("http://127.0.0.1:47291/callback");
+    // The guided flow ends in the one-button sign-in.
+    expect(findButton(tab.containerEl, "Sign in with GitLab")).toBeTruthy();
+  });
+
   it("renders Test & Save + Create token link on hosted GitLab token accounts and Reconnect on OAuth accounts", async () => {
     const plugin = makePlugin();
     plugin.store.getSettings().credentials = [

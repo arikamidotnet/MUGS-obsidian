@@ -88,12 +88,14 @@ inspect dirty/unpushed clones before any recovery; never force-push.
    repository, branch and which top-level folder belongs to which person.
    If both sides already contain files, compare them **before** connecting.
 2. In **Settings → MUGS → Accounts → Add another account**, select GitLab or
-   GitHub. For GitLab you can either **Sign in with GitLab (OAuth)** (paste your
-   OAuth **Application ID**; MUGS handles the rest with auto-refreshing tokens)
-   or paste an **access token** — use the **Create token in GitLab ↗** link for
-   a prefilled least-privilege token. **Base URL** and **Label** are filled in
-   automatically under **Advanced options**, where you can also set a self-hosted
-   endpoint, username, or **Allowed repositories** to pin MUGS to a single repo.
+   GitHub. For GitLab you can either **Sign in with GitLab (OAuth)** — on
+   gitlab.com this is a single button; on a self-hosted instance a guided
+   checklist walks whoever sets it up through creating the MUGS application
+   once per instance — or paste an **access token** (the **Create token in
+   GitLab ↗** link prefills a least-privilege token). **Base URL** and **Label**
+   are filled in automatically under **Advanced options**, where you can also
+   set a self-hosted endpoint, username, or **Allowed repositories** to pin
+   MUGS to a single repo.
    For a **Local** repository, enter its directory path (plain `/path/to/repo`
    or `file:///path/to/repo`). **Test connection** probes the account before
    saving; press **Add account** (or **Sign in with GitLab**) to save immediately.

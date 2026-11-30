@@ -12,7 +12,7 @@ import type { Credential, SyncDirection, ObsidianScope, ObsidianEntryPolicy, Fol
 import type { KdfParams } from "./schema";
 import type { RepoSummary } from "./providers/types";
 import { buildProvider, PROVIDER_OPTIONS, providerOption, prefillBaseUrl } from "./providers/factory";
-import { DEFAULT_OAUTH_REDIRECT_URI, buildGitLabCreateTokenUrl, encodeOAuthSecret } from "./providers/gitlabOAuth";
+import { DEFAULT_OAUTH_REDIRECT_URI, buildGitLabCreateTokenUrl, encodeOAuthSecret, gitlabOriginFromBaseUrl } from "./providers/gitlabOAuth";
 import { validateBaseUrl, validateCredentialForm, normalizeLocalBaseUrl, type FieldProblem } from "./providers/validate";
 import type { CredentialStatus } from "./store";
 import { INTERVAL_PRESETS, resolveIntervalSeconds, presetIdForSeconds } from "./sync/cadence";
@@ -70,6 +70,12 @@ function isSelfHostedGitLab(baseUrl: string): boolean {
   } catch {
     return true;
   }
+}
+
+/** Copy `text` to the clipboard and show a confirmation Notice. */
+function copyWithNotice(text: string, notice: string): void {
+  void navigator.clipboard?.writeText(text);
+  new Notice(notice);
 }
 
 /** Debounce for auto-applying settings after the last edit (ms). */
@@ -1123,6 +1129,68 @@ b.setButtonText("Remove").setClass("mugs-link-btn").onClick(() => {
     addWrap.appendChild(addBtn);
   }
 
+  /** Guided first-time GitLab OAuth setup: a numbered checklist (direct link to
+   *  the instance's Applications page, copy buttons for the redirect URI and
+   *  scopes, then the Application ID input) ending in the one-button sign-in.
+   *  The Application ID is created ONCE per GitLab instance — every teammate on
+   *  it afterwards signs in with a single button press. Skipped entirely when
+   *  the distribution bundle carries a built-in Application ID. */
+  private renderGitLabOAuthGuide(rowsEl: HTMLElement, currentId: string, onChange: (v: string) => void, baseUrl: string): void {
+    const origin = gitlabOriginFromBaseUrl(baseUrl);
+    const guide = rowsEl.createDiv({ cls: "mugs-oauth-guide" });
+    guide.createEl("p", {
+      cls: "mugs-oauth-guide-title",
+      text: "First time on this GitLab instance? Create the MUGS application once (any account or an admin can host it) — every teammate then signs in with one click.",
+    });
+    const list = guide.createEl("ol", { cls: "mugs-oauth-guide-steps" });
+
+    // Step 1 — direct link to the instance's Applications page.
+    const s1 = list.createEl("li");
+    s1.createEl("span", { text: "Open GitLab's Applications page and click \"Add new application\". " });
+    const open = document.createElement("a");
+    open.className = "mugs-token-helper-link";
+    open.href = `${origin}/-/user_settings/applications`;
+    open.target = "_blank";
+    open.rel = "noopener noreferrer";
+    open.textContent = "Open ↗";
+    s1.appendChild(open);
+
+    // Step 2 — redirect URI + copy button.
+    const s2 = list.createEl("li");
+    s2.createEl("span", { text: "Set the Redirect URI to " });
+    s2.createEl("code", { text: DEFAULT_OAUTH_REDIRECT_URI });
+    s2.createEl("span", { text: " (leave \"Confidential\" unchecked). " });
+    const copyUri = document.createElement("button");
+    copyUri.type = "button";
+    copyUri.className = "mugs-link-btn";
+    copyUri.textContent = "Copy URI";
+    copyUri.addEventListener("click", () => copyWithNotice(DEFAULT_OAUTH_REDIRECT_URI, "MUGS: copied OAuth redirect URI."));
+    s2.appendChild(copyUri);
+
+    // Step 3 — scopes + copy button.
+    const s3 = list.createEl("li");
+    s3.createEl("span", { text: "Tick the scopes " });
+    s3.createEl("code", { text: "read_api, write_repository, read_user" });
+    s3.createEl("span", { text: " and Save. " });
+    const copyScopes = document.createElement("button");
+    copyScopes.type = "button";
+    copyScopes.className = "mugs-link-btn";
+    copyScopes.textContent = "Copy scopes";
+    copyScopes.addEventListener("click", () => copyWithNotice("read_api,write_repository,read_user", "MUGS: copied OAuth scopes."));
+    s3.appendChild(copyScopes);
+
+    // Step 4 — paste the Application ID.
+    const s4 = list.createEl("li");
+    s4.createEl("span", { text: "Copy the Application ID GitLab shows after saving and paste it here:" });
+    new Setting(s4)
+      .setName("Application ID (Client ID)")
+      .addText((t) => {
+        t.setPlaceholder("GitLab OAuth Application ID");
+        t.setValue(currentId);
+        t.onChange((v) => onChange(v.trim()));
+      });
+  }
+
   /** Add-account form using native Obsidian Setting rows. Hosted providers
    *  lead with just Provider + Token; Base URL / Label / Username / repo filter
    *  fold into an "Advanced options" disclosure (auto-opened for self-hosted-
@@ -1303,25 +1371,10 @@ b.setButtonText("Remove").setClass("mugs-link-btn").onClick(() => {
             text: "Press the button below and approve MUGS in your browser — no setup needed. Tokens refresh automatically.",
           });
         } else {
-          new Setting(rowsEl)
-            .setName("Application ID (Client ID)")
-            .setDesc("Create a non-confidential GitLab OAuth application with scopes: read_api, write_repository, read_user.")
-            .addText((t) => {
-              t.setPlaceholder("GitLab OAuth Application ID");
-              t.setValue(oauthClientId);
-              t.onChange((v) => { oauthClientId = v.trim(); });
-            });
-          const hint = rowsEl.createDiv({ cls: "mugs-oauth-hint" });
-          hint.createEl("span", { text: `Redirect URI: ${DEFAULT_OAUTH_REDIRECT_URI} ` });
-          const copyBtn = document.createElement("button");
-          copyBtn.type = "button";
-          copyBtn.className = "mugs-link-btn";
-          copyBtn.textContent = "Copy URI";
-          copyBtn.addEventListener("click", () => {
-            void navigator.clipboard?.writeText(DEFAULT_OAUTH_REDIRECT_URI);
-            new Notice("MUGS: copied OAuth redirect URI.");
-          });
-          hint.appendChild(copyBtn);
+          // Guided one-time setup: the Application ID is created ONCE per GitLab
+          // instance (any account can host it); every teammate then signs in with
+          // one click. This checklist walks the creator through it.
+          this.renderGitLabOAuthGuide(rowsEl, oauthClientId, (v) => { oauthClientId = v; }, baseUrl);
         }
       } else {
         new Setting(rowsEl)

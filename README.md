@@ -48,7 +48,10 @@ the installable assets.
   device-local: a second device re-enters them via **Update token → Test &
   Save** (or **Reconnect** for OAuth) on the existing account, so connected
   folders are never broken. GitLab accounts can also sign in with OAuth 2.0
-  (PKCE, least-privilege scopes, auto-refresh).
+  (PKCE, least-privilege scopes, auto-refresh): one button on gitlab.com when
+  the bundle ships a built-in Application ID (injected at build time from a
+  GitHub Actions secret — never committed), and a guided once-per-instance
+  checklist elsewhere.
   Configuration-directory sync is not fully implemented; an opt-in control is not
   a guarantee that `.obsidian/` files are synchronized. Credential-bearing plugin
   data must stay excluded.
