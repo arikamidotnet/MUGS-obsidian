@@ -65,6 +65,9 @@ import { MCP_SERVER_NAME } from "./mcp/server";
 // Injected at build time by esbuild (define) from styles.css so the plugin's
 // Map/Diff/settings UI is self-contained in main.js — no separate file to copy.
 declare const __MUGS_CSS__: string;
+// Optional built-in GitLab OAuth Application ID (set from MUGS_GITLAB_CLIENT_ID
+// at build time). Empty -> users enter their own Application ID (self-hosted).
+declare const __MUGS_GITLAB_CLIENT_ID__: string;
 
 // The shipped obsidian typings don't declare addStyleTag, but it's a real Plugin
 // runtime method that injects a <style> tag into the document head. Augment the
@@ -413,6 +416,18 @@ export default class MugsPlugin extends Plugin {
     return this.store.getToken(credentialId);
   }
 
+  /** The built-in GitLab OAuth Application ID baked in at build time (gitlab.com
+   *  distribution app). Empty string means none — the user supplies their own
+   *  Application ID (always the case for self-hosted instances). Guarded so a
+   *  test bundle without the define degrades to "" instead of throwing. */
+  gitlabDefaultClientId(): string {
+    try {
+      return typeof __MUGS_GITLAB_CLIENT_ID__ === "string" ? __MUGS_GITLAB_CLIENT_ID__.trim() : "";
+    } catch {
+      return "";
+    }
+  }
+
   /** Run an interactive GitLab OAuth 2.0 (PKCE + 127.0.0.1 loopback) sign-in flow.
    *  Opens the user's browser, receives the callback code, exchanges it for tokens,
    *  and resolves the authenticated GitLab username. Aborted cleanly on plugin unload. */
@@ -422,12 +437,16 @@ export default class MugsPlugin extends Plugin {
     redirectUri?: string;
     signal?: AbortSignal;
   }): Promise<{ bundle: OAuthTokenBundle; username?: string; redirectUri: string }> {
+    const clientId = opts.clientId?.trim() || this.gitlabDefaultClientId();
+    if (!clientId) {
+      throw new Error("no GitLab OAuth Application ID configured — enter one or set MUGS_GITLAB_CLIENT_ID at build time");
+    }
     const redirectUri = opts.redirectUri?.trim() || DEFAULT_OAUTH_REDIRECT_URI;
     const origin = gitlabOriginFromBaseUrl(opts.baseUrl);
     const { codeVerifier, codeChallenge, state } = generatePkcePair();
     const authorizeUrl = buildGitLabAuthorizeUrl({
       origin,
-      clientId: opts.clientId.trim(),
+      clientId,
       redirectUri,
       codeChallenge,
       state,
@@ -453,7 +472,7 @@ export default class MugsPlugin extends Plugin {
       });
       const bundle = await exchangeGitLabCode({
         origin,
-        clientId: opts.clientId.trim(),
+        clientId,
         redirectUri,
         code,
         codeVerifier,

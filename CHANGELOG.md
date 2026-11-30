@@ -2,6 +2,16 @@
 
 Version highlights for each published GitHub release, newest first. Installable assets live on the [Releases page](https://github.com/arikamidotnet/MUGS-obsidian/releases).
 
+## 0.4.29 highlights
+
+- **GitLab OAuth is now a one-button flow.** When the distribution bundle
+  carries a built-in GitLab OAuth Application ID (`MUGS_GITLAB_CLIENT_ID` at
+  build time), connecting on gitlab.com is just: **Sign in with GitLab** →
+  approve in the browser → done — no Application ID, redirect URI, or scope
+  setup, and no OAuth application per teammate. Self-hosted instances paste
+  their instance's Application ID once (or build with the same variable).
+  **Reconnect** works without re-asking, and manual tokens remain available.
+
 ## 0.4.28 highlights
 
 - **Release distribution refresh.** No code changes since 0.4.27 — this version

@@ -45,9 +45,13 @@ jobs:
 
       - run: npm ci
 
+      # Optional built-in GitLab OAuth Application ID: when the MUGS_GITLAB_CLIENT_ID
+      # secret is set, published bundles get the one-button "Sign in with GitLab" flow.
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+        env:
+          MUGS_GITLAB_CLIENT_ID: ${{ secrets.MUGS_GITLAB_CLIENT_ID || '' }}
 
       - name: Verify version consistency
         env:

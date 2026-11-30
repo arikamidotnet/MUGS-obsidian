@@ -60,6 +60,18 @@ function maskToken(token: string): string {
   return `••••${token.slice(-4)}`;
 }
 
+/** True when a GitLab base URL points at anything other than gitlab.com
+ *  (self-hosted instances never use the built-in distribution Application ID). */
+function isSelfHostedGitLab(baseUrl: string): boolean {
+  const trimmed = baseUrl.trim();
+  if (!trimmed) return false;
+  try {
+    return new URL(trimmed).hostname.toLowerCase() !== "gitlab.com";
+  } catch {
+    return true;
+  }
+}
+
 /** Debounce for auto-applying settings after the last edit (ms). */
 const AUTO_APPLY_MS = 700;
 
@@ -849,7 +861,8 @@ export class MugsSettingTab extends PluginSettingTab {
   /** Re-run GitLab OAuth PKCE for an existing OAuth credential (preserving `id` and all mappings). */
   private async reconnectOAuthInPlace(id: string): Promise<void> {
     const current = this.view().credentials.find((x) => x.id === id);
-    if (!current || !current.oauth?.clientId) {
+    const builtinGitLabClientId = ((this.plugin as unknown as { gitlabDefaultClientId?: () => string }).gitlabDefaultClientId?.() ?? "").trim();
+    if (!current || (!current.oauth?.clientId && !builtinGitLabClientId)) {
       new Notice("MUGS: this account has no OAuth Application ID configured.");
       return;
     }
@@ -868,8 +881,8 @@ export class MugsSettingTab extends PluginSettingTab {
     try {
       const res = await start.call(this.plugin, {
         baseUrl: current.baseUrl,
-        clientId: current.oauth.clientId,
-        redirectUri: current.oauth.redirectUri,
+        clientId: current.oauth?.clientId || builtinGitLabClientId,
+        redirectUri: current.oauth?.redirectUri,
       });
       this.edit((d) => d.upsertCredential({
         ...current,
@@ -877,7 +890,7 @@ export class MugsSettingTab extends PluginSettingTab {
         username: res.username ?? current.username,
         token: encodeOAuthSecret(res.bundle),
         oauth: {
-          clientId: current.oauth!.clientId,
+          clientId: current.oauth?.clientId || builtinGitLabClientId,
           redirectUri: res.redirectUri,
           expiresAt: res.bundle.expiresAt,
           scope: res.bundle.scope,
@@ -1119,7 +1132,11 @@ b.setButtonText("Remove").setClass("mugs-link-btn").onClick(() => {
    *  account live, and "Add account" commits immediately. */
   private addCredentialForm(card: HTMLElement): void {
     let kind: Credential["kind"] = PROVIDER_OPTIONS[0]?.kind ?? "gitlab";
-    let authMode: "token" | "oauth" = "token";
+    // GitLab OAuth becomes a one-button flow when the distribution bundle ships
+    // a built-in Application ID (gitlab.com); self-hosted instances still enter
+    // their own Application ID once.
+    const builtinGitLabClientId = ((this.plugin as unknown as { gitlabDefaultClientId?: () => string }).gitlabDefaultClientId?.() ?? "").trim();
+    let authMode: "token" | "oauth" = PROVIDER_OPTIONS[0]?.kind === "gitlab" && builtinGitLabClientId ? "oauth" : "token";
     let oauthClientId = "";
     let oauthController: AbortController | null = null;
     let label = providerOption(kind)?.label ?? kind; // auto-filled; editable
@@ -1163,7 +1180,7 @@ b.setButtonText("Remove").setClass("mugs-link-btn").onClick(() => {
     };
 
     const startOAuthSignIn = async (): Promise<void> => {
-      const clientId = oauthClientId.trim();
+      const clientId = oauthClientId.trim() || builtinGitLabClientId;
       if (!clientId) {
         testStatusEl.empty();
         testStatusEl.createEl("div", { cls: "mugs-field-error", text: "Enter your GitLab OAuth Application ID first." });
@@ -1199,6 +1216,8 @@ b.setButtonText("Remove").setClass("mugs-link-btn").onClick(() => {
           redirectUri: DEFAULT_OAUTH_REDIRECT_URI,
           signal: oauthController.signal,
         });
+        // Remember which Application ID produced the grant (built-in or pasted)
+        // so Reconnect reuses it without asking again.
         const finalLabel = labelTouched && label ? label : (res.username ? `GitLab (${res.username})` : label);
         this.edit((d) => d.upsertCredential({
           id: newId(),
@@ -1276,25 +1295,34 @@ b.setButtonText("Remove").setClass("mugs-link-btn").onClick(() => {
       }
 
       if (kind === "gitlab" && authMode === "oauth") {
-        new Setting(rowsEl)
-          .setName("Application ID (Client ID)")
-          .setDesc("Create a non-confidential GitLab OAuth application with scopes: read_api, write_repository, read_user.")
-          .addText((t) => {
-            t.setPlaceholder("GitLab OAuth Application ID");
-            t.setValue(oauthClientId);
-            t.onChange((v) => { oauthClientId = v.trim(); });
+        if (builtinGitLabClientId && !isSelfHostedGitLab(baseUrl)) {
+          // One-button flow: the distribution bundle carries a gitlab.com
+          // Application ID — nothing for the user to create or paste.
+          rowsEl.createEl("p", {
+            cls: "mugs-oauth-hint",
+            text: "Press the button below and approve MUGS in your browser — no setup needed. Tokens refresh automatically.",
           });
-        const hint = rowsEl.createDiv({ cls: "mugs-oauth-hint" });
-        hint.createEl("span", { text: `Redirect URI: ${DEFAULT_OAUTH_REDIRECT_URI} ` });
-        const copyBtn = document.createElement("button");
-        copyBtn.type = "button";
-        copyBtn.className = "mugs-link-btn";
-        copyBtn.textContent = "Copy URI";
-        copyBtn.addEventListener("click", () => {
-          void navigator.clipboard?.writeText(DEFAULT_OAUTH_REDIRECT_URI);
-          new Notice("MUGS: copied OAuth redirect URI.");
-        });
-        hint.appendChild(copyBtn);
+        } else {
+          new Setting(rowsEl)
+            .setName("Application ID (Client ID)")
+            .setDesc("Create a non-confidential GitLab OAuth application with scopes: read_api, write_repository, read_user.")
+            .addText((t) => {
+              t.setPlaceholder("GitLab OAuth Application ID");
+              t.setValue(oauthClientId);
+              t.onChange((v) => { oauthClientId = v.trim(); });
+            });
+          const hint = rowsEl.createDiv({ cls: "mugs-oauth-hint" });
+          hint.createEl("span", { text: `Redirect URI: ${DEFAULT_OAUTH_REDIRECT_URI} ` });
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "mugs-link-btn";
+          copyBtn.textContent = "Copy URI";
+          copyBtn.addEventListener("click", () => {
+            void navigator.clipboard?.writeText(DEFAULT_OAUTH_REDIRECT_URI);
+            new Notice("MUGS: copied OAuth redirect URI.");
+          });
+          hint.appendChild(copyBtn);
+        }
       } else {
         new Setting(rowsEl)
           .setName("Token")

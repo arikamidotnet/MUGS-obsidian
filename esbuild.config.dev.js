@@ -9,6 +9,11 @@ const cssPath = path.join(__dirname, "styles.css")
 let __MUGS_CSS__ = ""
 try { __MUGS_CSS__ = fs.readFileSync(cssPath, "utf8") } catch (e) { /* optional */ }
 
+// Optional built-in GitLab OAuth Application ID (gitlab.com distribution app).
+// Set MUGS_GITLAB_CLIENT_ID at build time to make GitLab OAuth a one-button
+// flow; unset -> users enter their own Application ID (self-hosted instances).
+const __MUGS_GITLAB_CLIENT_ID__ = process.env.MUGS_GITLAB_CLIENT_ID || ""
+
 const banner = `/*
 MUGS — Multi-User Git Sync.
 This bundle is the development build (unminified). Run "npm run dev" to watch.
@@ -17,7 +22,7 @@ This bundle is the development build (unminified). Run "npm run dev" to watch.
 const context = await esbuild.context({
   banner: { js: banner },
   entryPoints: ["src/main.ts"],
-  define: { __MUGS_CSS__: JSON.stringify(__MUGS_CSS__) },
+  define: { __MUGS_CSS__: JSON.stringify(__MUGS_CSS__), __MUGS_GITLAB_CLIENT_ID__: JSON.stringify(__MUGS_GITLAB_CLIENT_ID__) },
   bundle: true,
   external: [
     "obsidian",

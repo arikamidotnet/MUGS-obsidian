@@ -19,20 +19,30 @@ empty Git directory does not exist in the repository tree.
 ## Sign in with GitLab (OAuth 2.0)
 
 MUGS supports GitLab OAuth 2.0 (Authorization Code + PKCE, no client secret)
-alongside manual access tokens, with automatic background token refresh:
+alongside manual access tokens, with automatic background token refresh.
 
-1. In GitLab (**Edit profile → Access → Applications**, or a Group/Instance
-   Application), create a **non-confidential** OAuth application with:
-   - **Redirect URI:** `http://127.0.0.1:47291/callback`
-   - **Scopes:** `read_api`, `write_repository`, `read_user`
-2. In **Settings → MUGS → Accounts → Add another account**, choose **GitLab**
-   and select **Sign in with GitLab (OAuth)**. Paste the **Application ID
-   (Client ID)** (optionally set **Allowed repositories** under **Advanced
-   options** to restrict MUGS to a single project such as `group/project`), and
-   click **Sign in with GitLab**.
-3. If an OAuth grant is ever revoked or opened on a second device, click
-   **Reconnect with GitLab** on the existing account card to refresh the session
-   in place without touching connected folders.
+**gitlab.com — one button.** In **Settings → MUGS → Accounts → Add another
+account**, choose **GitLab**, select **Sign in with GitLab (OAuth)**, and press
+**Sign in with GitLab**: your browser opens, you approve MUGS once, and the
+account connects with auto-refreshing tokens. No Application ID, redirect URI,
+or scope setup — the distribution ships with a built-in MUGS application.
+Optionally set **Allowed repositories** under **Advanced options** to pin MUGS
+to a single project such as `group/project`.
+
+**Self-hosted GitLab — one paste.** Create a **non-confidential** OAuth
+application on your instance (Group/Instance Applications; admin for
+instance-wide) with:
+- **Redirect URI:** `http://127.0.0.1:47291/callback`
+- **Scopes:** `read_api`, `write_repository`, `read_user`
+
+Then choose **Sign in with GitLab (OAuth)** in MUGS, paste the **Application
+ID (Client ID)** once, and press **Sign in with GitLab**. (Instance
+administrators can instead build the plugin with `MUGS_GITLAB_CLIENT_ID` set,
+which bakes the ID in and makes it a one-button flow for the whole instance.)
+
+If an OAuth grant is ever revoked or the vault is opened on a second device,
+click **Reconnect with GitLab** on the existing account card to refresh the
+session in place without touching connected folders.
 
 ## Create a GitLab token (PAT / Project token)
 
