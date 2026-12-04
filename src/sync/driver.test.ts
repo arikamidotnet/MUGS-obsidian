@@ -1360,6 +1360,29 @@ describe("syncAllMappings — async OAuth token resolution", () => {
     expect(capturedGitUser).toBe("oauth2");
   });
 
+  it("attributes the OAuth commit to the credential's username, not oauth2", async () => {
+    // GitLab OAuth forces the git auth username to `oauth2` (required for
+    // git-over-HTTPS), so the commit identity must come from the credential's
+    // username — otherwise every push shows `oauth2` as the author/committer.
+    const { runner, calls, callOpts } = makeRunner({ head: "L1", remote: "R1", ancestor: true, cloned: false, changedPaths: ["notes/todo.md"] });
+    await syncAllMappings({
+      mappings: [mapping()],
+      credentials: [credential({ authMode: "oauth", username: "alice", oauth: { clientId: "cid", redirectUri: "http://127.0.0.1:47291/callback" } })],
+      getToken: async () => "oauth-fresh-token",
+      buildProvider: () => fakeProvider(fakeRepo("m1")),
+      cloneRoot: CLONE_ROOT,
+      runner,
+      lastSync: spyAccessor("").accessor, // unpushed -> push
+    });
+    const idx = calls.findIndex((cl) => cl.includes("commit-tree"));
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const env = callOpts[idx]?.env ?? {};
+    expect(env["GIT_COMMITTER_NAME"]).toBe("alice");
+    expect(env["GIT_COMMITTER_EMAIL"]).toBe("alice@noreply.example.com");
+    expect(env["GIT_AUTHOR_NAME"]).toBe("alice");
+    expect(env["GIT_AUTHOR_EMAIL"]).toBe("alice@noreply.example.com");
+  });
+
   it("reports a clear OAuth session-expired skip reason when async getToken returns undefined", async () => {
     const { runner } = makeRunner({ head: "L1", remote: "L1", ancestor: true, cloned: true });
     const outcomes = await syncAllMappings({

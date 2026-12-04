@@ -2,6 +2,17 @@
 
 Version highlights for each published GitHub release, newest first. Installable assets live on the [Releases page](https://github.com/arikamidotnet/MUGS-obsidian/releases).
 
+## 0.4.31 highlights
+
+- **Fix: GitLab OAuth commits no longer attributed to `oauth2`.** GitLab
+  requires the literal username `oauth2` for OAuth 2.0 git-over-HTTPS, so MUGS
+  used it for both authentication and commit attribution — every commit on an
+  OAuth account showed `oauth2 <oauth2@noreply.gitlab.com>` instead of the
+  person who signed in. Sync commits are now attributed to the account's real
+  username (fetched at sign-in via `GET /api/v4/user`, or entered manually for
+  token accounts): `alice <alice@noreply.gitlab.com>`. Pinned agent
+  sub-accounts still take precedence, and local providers are unchanged.
+
 ## 0.4.29 highlights
 
 - **GitLab OAuth is now a one-button flow.** When the distribution bundle

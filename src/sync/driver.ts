@@ -316,6 +316,11 @@ export async function syncAllMappings(deps: SyncDriverDeps, opts: SyncAllOptions
         dryRun: opts.dryRun,
         signal: opts.signal,
         uncertain: deps.watcherUncertain,
+        // For GitLab OAuth the git auth username above is forced to `oauth2`,
+        // so attribute commits to the credential's real username (the acting
+        // human fetched at sign-in). Token creds: same value as the auth
+        // username when set; local creds leave it unset (git config path).
+        committerName: credential.username,
       };
       const result = await manager.syncMapping(mapping, repo, auth, sopts);
       if (result.kind === "blocked") {

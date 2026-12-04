@@ -224,6 +224,12 @@ export interface SyncOpts {
    *  pass — every file is re-verified so a same-size/same-mtime replacement can never
    *  report a false success. */
   uncertain?: boolean;
+  /** ADDITIVE: the human username to attribute commits to. For GitLab OAuth the git
+   *  auth username is forced to `oauth2` (GitLab's git-over-HTTPS requirement), so the
+   *  real acting user comes from the credential — without this, every commit would
+   *  show `oauth2` instead of the person who signed in. When absent, the git auth
+   *  username (or git config on local providers) is used as before. */
+  committerName?: string;
 }
 
 /** Result of one sync pass for a mapping. */
@@ -555,11 +561,15 @@ export class CloneManager {
    *  credential's username with a noreply email on the git host. Never the
    *  machine's global git config — unset on a fresh teammate machine, where
    *  every push would fail with "tell me who you are". */
-  private committerFor(mapping: FolderMapping, auth: GitAuth | undefined, repo: RepoSummary): Author | undefined {
+  private committerFor(mapping: FolderMapping, auth: GitAuth | undefined, repo: RepoSummary, committerName?: string): Author | undefined {
     const agent = this.pickAgent?.(mapping);
     const ref = agent ? authorRefForAgent(agent) : undefined;
     if (ref?.email) return { name: ref.name, email: ref.email };
-    const name = auth?.username;
+    // For GitLab OAuth the git auth username is forced to `oauth2` (GitLab's
+    // git-over-HTTPS requirement). The real acting user is the credential's
+    // username, supplied via committerName — prefer it so commits are attributed
+    // to the person who signed in, not the literal `oauth2`.
+    const name = committerName || auth?.username;
     if (!name) return undefined; // local provider — falls back to git config (tests set it)
     let host = "mugs.local";
     try {
@@ -775,7 +785,7 @@ export class CloneManager {
     }
 
     // Committer identity for every push this pass (fresh-machine safe).
-    const committer = this.committerFor(mapping, auth, repo);
+    const committer = this.committerFor(mapping, auth, repo, opts.committerName);
     const firstPush = base === "" && (opts.firstSync ?? "pull") === "push" && mapping.direction !== "pull-only" &&
       (this.syncs.pendingOps?.(mapping.id)?.length ?? 0) === 0;
     let freshClone = false;
