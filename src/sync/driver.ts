@@ -45,8 +45,13 @@ export interface SyncOutcome {
   counts?: SyncResult["counts"];
   /** ADDITIVE (S02/§9): per-file blocked outcomes with redacted reasons. */
   blocked?: SyncResult["blocked"];
-  /** ADDITIVE (S01): pendingOps stuck in "failed" after recovery. */
+  /** ADDITIVE (S01): pendingOps stuck in "failed" state after recovery. */
   pendingFailures?: number;
+  /** ADDITIVE (R05): set on check-only (remote-probe) outcomes. */
+  checkOnly?: boolean;
+  /** ADDITIVE (R05): for check-only outcomes — the remote tip moved (or the
+   *  probe was inconclusive), so a FULL pass is warranted; false = idle. */
+  remoteChanged?: boolean;
 }
 
 /** Options accepted by the injected provider factory (mirrors buildProvider). */
@@ -178,6 +183,11 @@ export function resolveRepo(
 export interface SyncAllOptions {
   dryRun?: boolean;
   signal?: AbortSignal;
+  /** ADDITIVE (R05): run only the cheap remote-tip probe per mapping — no fetch,
+   *  merge, commit or push. Outcomes carry `checkOnly: true` and `remoteChanged`;
+   *  nothing is recorded. The caller (scheduler) follows up with a FULL run when
+   *  any mapping reports `remoteChanged` (or local work is pending). */
+  remoteCheckOnly?: boolean;
 }
 
 /** Run one sync pass over every mapping and return a per-mapping outcome list.
@@ -321,8 +331,20 @@ export async function syncAllMappings(deps: SyncDriverDeps, opts: SyncAllOptions
         // human fetched at sign-in). Token creds: same value as the auth
         // username when set; local creds leave it unset (git config path).
         committerName: credential.username,
+        remoteCheckOnly: opts.remoteCheckOnly,
       };
       const result = await manager.syncMapping(mapping, repo, auth, sopts);
+      if (result.checkOnly) {
+        // R05: the probe ran (no fetch/merge/commit/push, nothing recorded).
+        // Surface the verdict; the scheduler follows up with a FULL pass when
+        // `remoteChanged` (or local work is pending).
+        record(outcome(mapping, "ok", {
+          pull: "none", push: false, kind: "idle",
+          checkOnly: true, remoteChanged: result.remoteChanged === true,
+          newRemoteSha: result.newRemoteSha,
+        }));
+        continue;
+      }
       if (result.kind === "blocked") {
         // S03: recoverable stop — surfaced, never silently retried into a reset.
         deps.lastSync.recordSkipped?.(mapping.id, result.blockedReason ?? "blocked");

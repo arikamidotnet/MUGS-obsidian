@@ -336,4 +336,128 @@ describe("MugsPlugin runtime (E05) — realistic stubs + fake timers", () => {
     await vi.advanceTimersByTimeAsync(2000);
     expect(p.tickSync).not.toHaveBeenCalled();
   });
+
+  it("an idle tick runs the cheap remote-only probe, not the full pass (R05)", async () => {
+    const p = new (await loadPlugin())();
+    p.store = {
+      getSettings: () => ({
+        sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: false, entries: [] } },
+        mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+        lastSync: {},
+      }),
+      getConflicts: () => [],
+    };
+    p.startupUncertain = false;
+    p.lastRunAt = undefined; // first check allowed
+    p.runSync = vi.fn(async () => {});
+    p.executeSync = vi.fn(async () => true);
+    await p.tickSync();
+    expect(p.executeSync).toHaveBeenCalledWith(true, undefined, false, true); // probe
+    expect(p.runSync).not.toHaveBeenCalled();
+  });
+
+  it("a vault change (dirtySince) routes the tick to the FULL pass, not the probe", async () => {
+    const p = new (await loadPlugin())();
+    p.store = {
+      getSettings: () => ({
+        sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: false, entries: [] } },
+        mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+        lastSync: {},
+      }),
+      getConflicts: () => [],
+    };
+    p.startupUncertain = false;
+    p.lastRunAt = undefined;
+    p.dirtySince = Date.now();
+    p.runSync = vi.fn(async () => {});
+    p.executeSync = vi.fn(async () => true);
+    await p.tickSync();
+    expect(p.runSync).toHaveBeenCalledWith(true);
+    expect(p.executeSync).not.toHaveBeenCalled();
+  });
+
+  it("pending ops (no event) warrant the full pass over the probe", async () => {
+    const p = new (await loadPlugin())();
+    p.store = {
+      getSettings: () => ({
+        sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: false, entries: [] } },
+        mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+        lastSync: { m: { status: "ok", pendingOps: [{ path: "a.md", state: "pending", baseRef: "r" }] } },
+      }),
+      getConflicts: () => [],
+    };
+    p.startupUncertain = false;
+    p.lastRunAt = undefined;
+    p.runSync = vi.fn(async () => {});
+    p.executeSync = vi.fn(async () => true);
+    await p.tickSync();
+    expect(p.runSync).toHaveBeenCalledWith(true);
+    expect(p.executeSync).not.toHaveBeenCalled();
+  });
+
+  it("a probe that sees a remote move schedules an immediate full pass", async () => {
+    const p = new (await loadPlugin())();
+    p.store = {
+      getSettings: () => ({
+        sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: false, entries: [] } },
+        mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+        lastSync: {},
+      }),
+      getConflicts: () => [],
+    };
+    p.performProbePass = vi.fn(async () => [{
+      mappingId: "m", label: "m", status: "ok", kind: "idle", checkOnly: true, remoteChanged: true,
+    }]);
+    p.runSync = vi.fn(async () => {});
+    await p.executeSync(true, undefined, false, true);
+    expect(p.lastRemoteChangedAt).toBeTypeOf("number");
+    // The escalation is consumed by flushQueuedSync into a tickSync(true), which
+    // (lastRemoteChangedAt set) routes to the FULL pass.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(p.runSync).toHaveBeenCalledWith(true);
+  });
+
+  it("a probe that sees no remote move schedules no full pass", async () => {
+    const p = new (await loadPlugin())();
+    p.store = {
+      getSettings: () => ({
+        sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: false, entries: [] } },
+        mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+        lastSync: {},
+      }),
+      getConflicts: () => [],
+    };
+    p.performProbePass = vi.fn(async () => [{
+      mappingId: "m", label: "m", status: "ok", kind: "idle", checkOnly: true, remoteChanged: false,
+    }]);
+    p.runSync = vi.fn(async () => {});
+    await p.executeSync(true, undefined, false, true);
+    expect(p.lastRemoteChangedAt).toBeUndefined();
+    // No escalation: nothing queued, so no follow-up tick is scheduled.
+    expect(p.queuedSync).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(p.runSync).not.toHaveBeenCalled();
+  });
+
+  it("a changed .obsidian file (config sync on) warrants the full pass; an unchanged one does not", async () => {
+    const p = new (await loadPlugin())();
+    const settings = () => ({
+      sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: true, entries: [] } },
+      mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+      lastSync: { m: { status: "ok", lastPullAt: 2000, lastPushAt: 2000, contentSnapshot: { ".obsidian/global.css": [1000, 10] } } },
+    });
+    p.store = { getSettings: settings, getConflicts: () => [] };
+    p.startupUncertain = false;
+    // .obsidian/ is only reachable via the adapter walk (getFiles() skips it).
+    p.app.vault.adapter.list = async () => ([
+      { name: "global.css", type: "file" },      // vault-wide default
+      { name: "workspace.json", type: "file" },  // personal default — never warrants
+    ]);
+    // global.css changed since the last pass (mtime > lastDone): full pass warranted.
+    p.app.vault.adapter.stat = async () => ({ mtime: 3000, size: 42 });
+    expect(await p.fullPassWarranted()).toBe(true);
+    // Same stat as the snapshot (and predating the pass): nothing pending.
+    p.app.vault.adapter.stat = async () => ({ mtime: 1000, size: 10 });
+    expect(await p.fullPassWarranted()).toBe(false);
+  });
 });

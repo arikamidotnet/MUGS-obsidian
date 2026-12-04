@@ -602,6 +602,132 @@ describe("root sync (localFolder \".\", remotePath \"\") — real git end-to-end
     rmSync(f.base, { recursive: true, force: true });
   });
 
+  /** A vault mirror shaped like PRODUCTION Obsidian: getFiles() returns only
+   *  non-dot-folder files (Obsidian's vault registry never lists dot-folders), and
+   *  dot-folders are reachable only through an explicit adapter.list walk. This is
+   *  the exact shape main.ts's vaultMirror() has — the earlier fsRootVaultMirror
+   *  listed everything and had no listable seam, which is why the config-sync bug
+   *  (vault-wide .obsidian paths unreachable to the engine) passed every test while
+   *  breaking in production. */
+  function productionShapedVaultMirror(vaultRoot: string, enabled: boolean): VaultMirror {
+    const base = (folder: string) => (folder === "." ? vaultRoot : join(vaultRoot, folder));
+    // getFiles() equivalent: non-dot-folder files only, minus binary extensions.
+    const getFiles = (): string[] => {
+      const out: string[] = [];
+      const walk = (dir: string, rel = ""): void => {
+        for (const entry of readdirSync(dir)) {
+          const abs = join(dir, entry);
+          const p = rel ? `${rel}/${entry}` : entry;
+          if (entry.startsWith(".")) continue; // Obsidian never registers dot-folders
+          if (statSync(abs).isDirectory()) walk(abs, p);
+          else {
+            const ext = entry.includes(".") ? entry.slice(entry.lastIndexOf(".") + 1).toLowerCase() : "";
+            if (!["png", "jpg", "jpeg", "gif", "pdf", "zip"].includes(ext)) out.push(p);
+          }
+        }
+      };
+      if (existsSync(base("."))) walk(base("."));
+      return out;
+    };
+    // adapter.list walk of a dot-folder (the ONLY way .obsidian/ becomes reachable).
+    const listDot = async (rel: string): Promise<string[]> => {
+      const out: string[] = [];
+      const walk = (dir: string, r: string): void => {
+        for (const entry of readdirSync(dir)) {
+          const abs = join(dir, entry);
+          const p = r ? `${r}/${entry}` : entry;
+          if (statSync(abs).isDirectory()) walk(abs, p);
+          else out.push(p);
+        }
+      };
+      if (existsSync(join(vaultRoot, rel))) walk(join(vaultRoot, rel), rel);
+      return out;
+    };
+    return {
+      list: async (folder) => {
+        const rels = folder === "." ? getFiles() : [];
+        if (folder === "." && enabled) rels.push(...(await listDot(".obsidian")));
+        return rels;
+      },
+      read: async (folder, rel) => readFileSync(join(base(folder), rel), "utf8"),
+      write: async (folder, rel, content) => {
+        const p = join(base(folder), rel);
+        mkdirSync(p.slice(0, p.lastIndexOf("/")), { recursive: true });
+        writeFileSync(p, content);
+      },
+      remove: async (folder, rel) => {
+        const p = join(base(folder), rel);
+        if (existsSync(p)) unlinkSync(p);
+      },
+      // Production listable: a dot-folder path can appear in a vault listing only
+      // when it is .obsidian AND config sync is enabled (and only the walk can
+      // surface it). Other dot-folders and binary extensions are never listable.
+      listable: (p) => {
+        const segs = p.split("/");
+        if (segs[0] === ".obsidian") {
+          if (!enabled) return false;
+        } else if (segs.some((s) => s.startsWith("."))) {
+          return false;
+        }
+        const last = segs[segs.length - 1];
+        const ext = last.includes(".") ? last.slice(last.lastIndexOf(".") + 1).toLowerCase() : "";
+        return !["png", "jpg", "jpeg", "gif", "pdf", "zip"].includes(ext);
+      },
+    };
+  }
+
+  it("config sync (production-shaped mirror): vault-wide .obsidian content pushes+pulls; personal + plugin data.json stay local", async () => {
+    const f = rootFixture("obsidian-config");
+    // User A's vault: a vault-wide entry (global.css) + a personal one (workspace.json)
+    // + the plugin's own data.json (protected), plus a note.
+    const vaultA = f.vaultRoot;
+    writeFileSync(join(vaultA, "note.md"), "# note\n");
+    mkdirSync(join(vaultA, ".obsidian"), { recursive: true });
+    writeFileSync(join(vaultA, ".obsidian", "global.css"), "body { background: #fafafa; }\n");
+    writeFileSync(join(vaultA, ".obsidian", "workspace.json"), '{"personal":true}\n');
+    mkdirSync(join(vaultA, ".obsidian", "plugins", "mugs-obsidian"), { recursive: true });
+    writeFileSync(join(vaultA, ".obsidian", "plugins", "mugs-obsidian", "data.json"), '{"secret":"A"}');
+    execSync(`git init -q --bare -b main "${f.remotePlain}"`);
+
+    const obsCfg = { enabled: true, entries: [] };
+    const aStore = new MugsStore(new MemoryIO());
+    const aOut = await syncAllMappings({
+      ...rootDeps(f, "cred-obs-a", "push", aStore),
+      obsidianConfig: obsCfg,
+      vaultMirror: productionShapedVaultMirror(vaultA, true),
+    });
+    expect(aOut[0].status).toBe("ok");
+
+    // User B: a SEPARATE, empty vault, config sync enabled. The pull must land the
+    // shared global.css + the note, but NEVER the personal workspace.json nor the
+    // protected plugin data.json.
+    const vaultB = join(f.base, "vault-b");
+    mkdirSync(vaultB, { recursive: true });
+    const bStore = new MugsStore(new MemoryIO());
+    const bOut = await syncAllMappings({
+      ...rootDeps(f, "cred-obs-b", "pull", bStore),
+      obsidianConfig: obsCfg,
+      vaultMirror: productionShapedVaultMirror(vaultB, true),
+    });
+    expect(bOut[0].status).toBe("ok");
+
+    expect(readFileSync(join(vaultB, "note.md"), "utf8")).toContain("# note");
+    expect(readFileSync(join(vaultB, ".obsidian", "global.css"), "utf8")).toContain("background");
+    // Personal + protected never arrived in B's vault.
+    expect(existsSync(join(vaultB, ".obsidian", "workspace.json"))).toBe(false);
+    expect(existsSync(join(vaultB, ".obsidian", "plugins", "mugs-obsidian", "data.json"))).toBe(false);
+
+    // The remote tree holds the shared entry + note, but NOT the personal/protected ones.
+    const check = join(f.base, "check-obs");
+    execSync(`git clone -q "${f.remotePlain}" "${check}"`);
+    const tree = execSync(`git -C "${check}" ls-tree -r --name-only HEAD`).toString();
+    expect(tree).toContain(".obsidian/global.css");
+    expect(tree).toContain("note.md");
+    expect(tree).not.toContain("workspace.json");
+    expect(tree).not.toContain("data.json");
+    rmSync(f.base, { recursive: true, force: true });
+  });
+
   it("User B pulls a shared root repo into a completely empty vault: every note arrives with status ok", async () => {
     const f = rootFixture("root-pull-empty");
     // Seed the remote the way User A's push would have left it.

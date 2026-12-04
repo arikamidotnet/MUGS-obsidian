@@ -1400,3 +1400,78 @@ describe("syncAllMappings — async OAuth token resolution", () => {
     });
   });
 });
+
+describe("syncAllMappings — remote-only probe (R05)", () => {
+  it("reports remoteChanged=false when the remote tip matches the recorded baseline, without fetch/commit/push or recording", async () => {
+    // Baseline R1 == remote tip R1: idle. The probe must only ls-remote — no
+    // fetch, no commit, no push — and must not touch the recorded state.
+    const { runner, calls } = makeRunner({ head: "L1", remote: "R1", ancestor: true, cloned: true });
+    const { accessor, state } = spyAccessor("R1");
+    const outcomes = await syncAllMappings({
+      mappings: [mapping()],
+      credentials: [credential()],
+      getToken: () => "t",
+      buildProvider: () => fakeProvider(fakeRepo("m1")),
+      cloneRoot: CLONE_ROOT,
+      runner,
+      lastSync: accessor,
+    }, { remoteCheckOnly: true });
+    expect(outcomes[0]).toMatchObject({ status: "ok", checkOnly: true, remoteChanged: false, kind: "idle" });
+    expect(calls.some((c) => c.includes("fetch"))).toBe(false);
+    expect(calls.some((c) => c.includes("commit-tree"))).toBe(false);
+    expect(calls.some((c) => c.includes("push"))).toBe(false);
+    expect(state.pull).toEqual([]);
+    expect(state.push).toEqual([]);
+  });
+
+  it("reports remoteChanged=true when the remote tip moved past the baseline", async () => {
+    const { runner, calls } = makeRunner({ head: "L1", remote: "R2", ancestor: true, cloned: true });
+    const { accessor, state } = spyAccessor("R1");
+    const outcomes = await syncAllMappings({
+      mappings: [mapping()],
+      credentials: [credential()],
+      getToken: () => "t",
+      buildProvider: () => fakeProvider(fakeRepo("m1")),
+      cloneRoot: CLONE_ROOT,
+      runner,
+      lastSync: accessor,
+    }, { remoteCheckOnly: true });
+    expect(outcomes[0]).toMatchObject({ status: "ok", checkOnly: true, remoteChanged: true });
+    expect(outcomes[0].newRemoteSha).toBe("R2");
+    expect(calls.some((c) => c.includes("fetch"))).toBe(false);
+    expect(state.pull).toEqual([]);
+  });
+
+  it("escalates to a full pass (remoteChanged) when there is no baseline yet", async () => {
+    // First-sync state: the probe has nothing to compare against — it must say
+    // "run the full pass", never "idle", or a never-synced mapping would never
+    // be initialized by the cheap poll.
+    const { runner } = makeRunner({ head: "L1", remote: "R1", ancestor: true, cloned: false });
+    const outcomes = await syncAllMappings({
+      mappings: [mapping()],
+      credentials: [credential()],
+      getToken: () => "t",
+      buildProvider: () => fakeProvider(fakeRepo("m1")),
+      cloneRoot: CLONE_ROOT,
+      runner,
+      lastSync: spyAccessor("").accessor,
+    }, { remoteCheckOnly: true });
+    expect(outcomes[0]).toMatchObject({ status: "ok", checkOnly: true, remoteChanged: true });
+  });
+
+  it("does not run the probe when the option is absent (full pass, as before)", async () => {
+    const { runner, calls } = makeRunner({ head: "L1", remote: "R1", ancestor: true, cloned: true });
+    const { accessor } = spyAccessor("R1");
+    await syncAllMappings({
+      mappings: [mapping()],
+      credentials: [credential()],
+      getToken: () => "t",
+      buildProvider: () => fakeProvider(fakeRepo("m1")),
+      cloneRoot: CLONE_ROOT,
+      runner,
+      lastSync: accessor,
+    });
+    // A full pass fetches (the probe would not) — proving the flag gates the behavior.
+    expect(calls.some((c) => c.includes("fetch"))).toBe(true);
+  });
+});

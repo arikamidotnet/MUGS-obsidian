@@ -25,7 +25,7 @@ import {
   DEFAULT_CLONE_DIRNAME,
   resolveCloneDir,
 } from "./ui/defaultDataSources";
-import type { MugsSettings, FolderMapping, Agent } from "./types";
+import type { MugsSettings, FolderMapping, Agent, ObsidianConfigPolicy } from "./types";
 import { analyzeReview, decideReviewBatch, reviewConfig } from "./runtime/reconciliationBulk";
 import { gitBlobId } from "./sync/reconciliation";
 import { checkRelPath } from "./git/safePath";
@@ -45,11 +45,12 @@ import { OAuthTokenManager } from "./runtime/oauthRefresh";
 import { ChildProcessRunner } from "./git/runner";
 import { GitClient } from "./git/client";
 import { syncAllMappings, storeWritableAccessor, storeConflictAccessor, storeHeldAccessor, type SyncOutcome } from "./sync/driver";
-import { BINARY_EXTENSIONS, resolveMappingForPath, normalizePath } from "./sync/exclusion";
+import { BINARY_EXTENSIONS, isInScope, resolveMappingForPath, normalizePath } from "./sync/exclusion";
 import { decideRun } from "./sync/schedule";
 import type { VaultMirror, WorkingTreeWriter } from "./sync/cloneManager";
-import { cloneDir } from "./sync/cloneManager";
+import { cloneDir, isSnapshotStale } from "./sync/cloneManager";
 import { repoToVaultPath } from "./sync/mirror";
+import { isProtectedMugsPath, shouldSyncObsidianPath } from "./sync/obsidianScope";
 import { normalizeVaultPath } from "./schema";
 import { EditorOpenGuard } from "./sync/editorOpen";
 import { FileSystemTrashStore } from "./sync/trash";
@@ -89,6 +90,23 @@ const EVENT_DEBOUNCE_MS = 20_000;
 /** Short coalesce window so bursts coalesce but a sync triggers within a short delay,
  *  not gated behind the full long debounce or the poll interval (per contract E05). */
 const EVENT_COALESCE_MS = 1500;
+
+/** Pure: is a set of (path, current stat) dirty against the snapshot recorded at the
+ *  last completed pass? A file is "dirty" when it CANNOT be treated as unchanged —
+ *  i.e. when {@link isSnapshotStale} says false (unreadable stat, missing snapshot
+ *  entry, or a changed mtime/size pair after the last pass). This is the exact
+ *  inverse of the steady-state skip, so the scheduler's dirtiness signal and the
+ *  merge engine's per-file skip can never disagree about whether work is pending. */
+export function dirtyAgainstSnapshot(
+  stats: Array<{ path: string; fp: [number, number] | undefined }>,
+  snapshot: Record<string, [number, number]> | undefined,
+  lastCompletedAt: number,
+): boolean {
+  for (const { path, fp } of stats) {
+    if (!isSnapshotStale(fp, snapshot?.[path], lastCompletedAt)) return true;
+  }
+  return false;
+}
 
 /** Status-bar states the plugin cycles through. */
 type BarState = "idle" | "syncing" | "synced" | "conflict" | "skipped" | "error" | "paused" | "hidden";
@@ -133,6 +151,9 @@ export default class MugsPlugin extends Plugin {
   private activeOAuthController?: AbortController;
   /** Epoch ms of the newest successful sync — renders the "✓ synced HH:MM" state. */
   private lastSyncedAt?: number;
+  /** Epoch ms of the last remote-tip move observed by the cheap check-only poll
+   *  (R05). The full pass that consumes it clears the flag via localWorkPending. */
+  private lastRemoteChangedAt?: number;
   /** Last terminal status-bar state (synced/conflict/skipped/error/paused/idle) —
    *  what the bar restores to when the window becomes visible again. */
   private lastTerminalBarState?: BarState;
@@ -509,7 +530,7 @@ export default class MugsPlugin extends Plugin {
     return () => { this.uiListeners.delete(listener); };
   }
 
-  private async executeSync(quiet = false, mappingId?: string, reviewOwned = false): Promise<boolean> {
+  private async executeSync(quiet = false, mappingId?: string, reviewOwned = false, remoteCheckOnly = false): Promise<boolean> {
     if (this.unloaded) return false;
     if (this.store.loadError) {
       // Unreadable data.json: never sync (nothing would be persistable) — the
@@ -520,6 +541,28 @@ export default class MugsPlugin extends Plugin {
     if (this.syncInFlight || this.resolutionInFlight || (this.reviewInFlight && !reviewOwned)) return false;
     this.syncInFlight = true;
     this.lastRunAt = Date.now();
+    if (remoteCheckOnly) {
+      // The cheap probe runs while local work may still be pending — the
+      // dirtySince watermark must survive so the full pass it can trigger
+      // (and the next tick) still knows a full run is warranted.
+      this.notifyUi();
+      const checkOutcomes = await this.performProbePass();
+      this.syncInFlight = false;
+      this.currentRunController = undefined;
+      // Any mapping whose remote tip moved (or whose probe was inconclusive):
+      // a full pass is required to consume it. Stamped + queued BEFORE the
+      // flush below so the follow-up runs immediately.
+      if (checkOutcomes.some((o) => o.checkOnly && o.remoteChanged)) {
+        this.lastRemoteChangedAt = Date.now();
+        this.queuedSync = true;
+      }
+      this.notifyUi();
+      this.flushQueuedSync();
+      return true;
+    }
+    // A FULL pass consumes the "remote moved" flag the check-only poll set:
+    // after this pass (fetch + merge) the tip it saw is synced to again.
+    this.lastRemoteChangedAt = undefined;
     this.dirtySince = undefined;
     try {
       return await this.performSync(quiet, mappingId);
@@ -528,6 +571,50 @@ export default class MugsPlugin extends Plugin {
       this.currentRunController = undefined;
       this.notifyUi();
       this.flushQueuedSync();
+    }
+  }
+
+  /** R05: the cheap remote-tip probe — runs the driver over every mapping in
+   *  `remoteCheckOnly` mode (one ls-remote per mapping; no fetch/merge/push,
+   *  nothing recorded). Returns the check-only outcomes so the caller can decide
+   *  whether a full pass follows. */
+  private async performProbePass(): Promise<SyncOutcome[]> {
+    const controller = new AbortController();
+    this.currentRunController = controller;
+    const settings = this.store.getSettings();
+    try {
+      return await syncAllMappings({
+        mappings: settings.mappings,
+        credentials: settings.credentials,
+        getToken: (id) => this.resolveToken(id),
+        buildProvider,
+        cloneRoot: this.cloneRoot(),
+        runner: new ChildProcessRunner(),
+        lastSync: storeWritableAccessor(this.store),
+        workingTree: this.workingTreeWriter(),
+        conflicts: storeConflictAccessor(this.store),
+        policy: settings.sync,
+        obsidianConfig: settings.sync.obsidianConfig,
+        editorOpen: this.editorOpen,
+        trash: this.trashStore(),
+        heldPaths: storeHeldAccessor(this.store).heldPaths,
+        pickAgent: this.pickAgent,
+        vaultMirror: this.vaultMirror(),
+        firstSyncDirection: settings.sync.firstSyncDirection,
+        onStatus: (message) => this.updateStatusBar("syncing", message),
+      }, {
+        signal: controller.signal,
+        remoteCheckOnly: true,
+      });
+    } catch {
+      // The probe must never crash the scheduler: treat it as inconclusive so
+      // the follow-up full pass handles the actual sync (and reports errors).
+      return settings.mappings.map((m) => ({
+        mappingId: m.id, label: m.label ?? m.id, status: "ok" as const,
+        kind: "idle" as const, checkOnly: true, remoteChanged: true,
+      }));
+    } finally {
+      this.currentRunController = undefined;
     }
   }
 
@@ -781,6 +868,38 @@ export default class MugsPlugin extends Plugin {
     };
   }
 
+  /** Recursively list files (vault-relative paths) under a vault-relative folder
+   *  via adapter.list. Obsidian's getFiles() NEVER sees dot-folders, so this is
+   *  the only way `.obsidian/` content becomes reachable to the mirror. A `seen`
+   *  set breaks symlinked directory loops; an unreadable folder lists nothing
+   *  (safe — inScope gates every path the result feeds). */
+  private async listVaultFilesUnder(base: string): Promise<string[]> {
+    const adapter = this.app.vault.adapter as unknown as {
+      list?(p: string): Promise<{ name: string; type: "file" | "folder" }[]>;
+    };
+    if (typeof adapter.list !== "function") return [];
+    const list: (p: string) => Promise<{ name: string; type: "file" | "folder" }[]> = adapter.list;
+    const out: string[] = [];
+    const seen = new Set<string>();
+    const visit = async (rel: string): Promise<void> => {
+      if (seen.has(rel)) return;
+      seen.add(rel);
+      let entries: { name: string; type: "file" | "folder" }[];
+      try {
+        entries = await list(rel);
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        const child = `${rel}/${e.name}`;
+        if (e.type === "folder") await visit(child);
+        else out.push(child);
+      }
+    };
+    await visit(base);
+    return out;
+  }
+
   /** Filesystem view of mapping vault folders backed by the Obsidian vault: listing
    *  uses vault.getFiles() (dot-folders like .obsidian/ and .mugs-clones/ are
    *  excluded automatically) minus known binary extensions — the mirror moves text.
@@ -818,10 +937,22 @@ export default class MugsPlugin extends Plugin {
       list: async (folder) => {
         const root = rootOf(folder);
         const files = this.app.vault.getFiles();
-        return files
+        const rels = files
           .filter((f) => !BINARY_EXTENSIONS.has(f.extension.toLowerCase()))
           .filter((f) => (root === "" ? true : f.path.startsWith(`${root}/`)))
           .map((f) => (root === "" ? f.path : f.path.slice(root.length + 1)));
+        // .obsidian/ content is invisible to getFiles() (Obsidian skips dot-folders).
+        // When config sync is enabled, list it explicitly so the mirror can move
+        // the vault-wide entries — the vault-wide/personal classification
+        // (shouldSyncObsidianPath via inScope) still decides WHICH of them sync;
+        // this only makes them reachable. Without this the feature could never
+        // see a local config change (and a remote-deleted config file could not
+        // be detected as a local deletion).
+        if (root === "" && this.store?.getSettings()?.sync?.obsidianConfig?.enabled) {
+          const dotFiles = await this.listVaultFilesUnder(".obsidian");
+          for (const p of dotFiles) rels.push(p);
+        }
+        return rels;
       },
       read: async (folder, rel) => {
         const p = vaultPath(folder, rel);
@@ -888,7 +1019,16 @@ export default class MugsPlugin extends Plugin {
       // a vault-side deletion (the binary-corruption guard).
       listable: (p) => {
         const segs = p.split("/");
-        if (segs.some((s) => s.startsWith("."))) return false;
+        // .obsidian/ is the ONLY dot-folder list() can surface — and only while
+        // config sync is enabled (list() walks it explicitly in that case). With
+        // the feature off, no .obsidian path can appear in a vault listing, so
+        // its remote twin must never read as a vault-side deletion. Other
+        // dot-folders (.mugs-clones, .git) are never listed and stay unlistable.
+        if (segs[0] === ".obsidian") {
+          if (this.store?.getSettings()?.sync?.obsidianConfig?.enabled !== true) return false;
+        } else if (segs.some((s) => s.startsWith("."))) {
+          return false;
+        }
         const last = segs[segs.length - 1];
         const ext = last.includes(".") ? last.slice(last.lastIndexOf(".") + 1).toLowerCase() : "";
         return !BINARY_EXTENSIONS.has(ext);
@@ -1177,7 +1317,13 @@ export default class MugsPlugin extends Plugin {
   /** One gated poll tick: run only when the pause gate allows it.
    *  Manual runSync callers should call markManualSyncRun() so scheduling
    *  timestamps are coherent (no double-interval waits after a manual click).
-   */
+   *
+   *  R05 split: the interval gate now measures the last CHECK (cheap remote-tip
+   *  poll), not the last heavy run — so a frequent check costs one ls-remote per
+   *  mapping (battery-friendly) and the FULL pass (fetch + merge + commit/push)
+   *  runs only when there is work: local vault changes since the last completed
+   *  pass, pending operations, open conflicts, a remote tip move the poll saw,
+   *  or startup uncertainty (first full pass after load re-verifies everything). */
   private async tickSync(eventTriggered = false): Promise<void> {
     if (this.unloaded) return;
     const settings = this.automaticSettings();
@@ -1202,7 +1348,105 @@ export default class MugsPlugin extends Plugin {
       return;
     }
     this.queuedSync = false;
-    await this.runSync(true); // executeSync stamps only a real run
+    if (eventTriggered || (await this.fullPassWarranted())) {
+      await this.runSync(true); // full pass: fetch + merge + commit/push
+    } else {
+      // Idle: the cheap remote-tip probe. It may escalate — a remote move stamps
+      // lastRemoteChangedAt, and the queued follow-up runs the full pass.
+      await this.executeSync(true, undefined, false, true);
+    }
+  }
+
+  /** True when a FULL sync pass is warranted right now — a cheap probe would
+   *  leave real work undone:
+   *  - a vault file changed under a mapping since the last pass (dirtySince);
+   *  - a remote tip move was observed by the last check-only poll;
+   *  - durable pending operations or open conflicts await re-verification;
+   *  - startup uncertainty (first full pass after load must re-verify content);
+   *  - a local `.obsidian/` file the config feature syncs changed since the
+   *    last completed pass (Obsidian fires NO vault events for `.obsidian/`,
+   *    so this stat check is the only way a config edit reaches a pass). */
+  private async fullPassWarranted(): Promise<boolean> {
+    if (this.dirtySince !== undefined) return true;
+    if (this.lastRemoteChangedAt !== undefined) return true;
+    if (this.startupUncertain) return true;
+    const settings = this.store.getSettings();
+    for (const m of settings.mappings) {
+      const ls = settings.lastSync[m.id];
+      if (ls?.pendingOps?.length) return true;
+      if (this.store.getConflicts(m.id).length > 0) return true;
+    }
+    return this.obsidianLocalPending(settings);
+  }
+
+  /** True when a local `.obsidian/` file that the enabled config feature syncs
+   *  changed (or disappeared) since the last completed pass. Obsidian never fires
+   *  vault events for `.obsidian/`, so without this a local config edit would
+   *  wait for the next remote change to piggyback on. Mirrors the merge engine's
+   *  steady-state skip (same isSnapshotStale + contentSnapshot + lastCompletedAt
+   *  inputs) — unreadable stat or a changed mtime/size pair reads as pending.
+   *  Unlistable paths (binary, disabled feature, protected) are ignored: the
+   *  engine could never list them, so they can't be local work. */
+  private async obsidianLocalPending(settings: MugsSettings): Promise<boolean> {
+    const cfg = settings.sync.obsidianConfig;
+    if (!cfg?.enabled) return false;
+    const adapter = this.app.vault.adapter as unknown as {
+      getBasePath?(): string;
+      stat?(p: string): Promise<{ mtime: number; size: number } | null>;
+    };
+    if (typeof adapter.stat !== "function") return false;
+    let base = "";
+    try { base = adapter.getBasePath?.() ?? ""; } catch { return false; }
+    for (const m of settings.mappings) {
+      const rels = await this.obsidianSyncableRels(m, cfg);
+      if (rels.length === 0) continue;
+      const ls = settings.lastSync[m.id];
+      const snap = ls?.contentSnapshot;
+      const lastDone = ls ? Math.max(ls.lastPullAt ?? 0, ls.lastPushAt ?? 0) : 0;
+      for (const rel of rels) {
+        const fp: [number, number] | undefined = await this.obsidianStat(base, rel);
+        if (!dirtyAgainstSnapshot([{ path: rel, fp }], snap, lastDone)) continue;
+        // Changed (or missing) since the last pass:
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** The vault-relative `.obsidian/` files the config feature actually syncs for a
+   *  mapping (vault-wide, non-binary, non-protected, in-scope). MUST walk
+   *  `.obsidian/` via adapter.list — getFiles() never lists dot-folders, so
+   *  filtering it would always yield nothing and a local config edit could never
+   *  be detected. For a non-root mapping `.obsidian/` is outside its localFolder,
+   *  so only root mappings yield anything. */
+  private async obsidianSyncableRels(m: FolderMapping, cfg: ObsidianConfigPolicy): Promise<string[]> {
+    const lf = normalizePath(m.localFolder);
+    if (lf !== ".") return [];
+    const prefix = m.remotePath ? normalizePath(m.remotePath) + "/" : "";
+    const out: string[] = [];
+    for (const p of await this.listVaultFilesUnder(".obsidian")) {
+      if (isProtectedMugsPath(p)) continue;
+      if (!shouldSyncObsidianPath(p, cfg)) continue;
+      const last = p.slice(p.lastIndexOf("/") + 1);
+      const ext = last.includes(".") ? last.slice(last.lastIndexOf(".") + 1).toLowerCase() : "";
+      if (BINARY_EXTENSIONS.has(ext)) continue;
+      if (!isInScope(m, prefix + p)) continue;
+      out.push(p);
+    }
+    return out;
+  }
+
+  private async obsidianStat(base: string, rel: string): Promise<[number, number] | undefined> {
+    const adapter = this.app.vault.adapter as unknown as {
+      stat?(p: string): Promise<{ mtime: number; size: number } | null>;
+    };
+    if (typeof adapter.stat !== "function") return undefined;
+    try {
+      const st = await adapter.stat(`${base}/${rel}`);
+      return st ? [st.mtime, st.size] : undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   private flushQueuedSync(): void {

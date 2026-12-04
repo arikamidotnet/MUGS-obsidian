@@ -230,6 +230,16 @@ export interface SyncOpts {
    *  show `oauth2` instead of the person who signed in. When absent, the git auth
    *  username (or git config on local providers) is used as before. */
   committerName?: string;
+  /** ADDITIVE: run only the cheap remote-tip probe, never the merge/commit/push pass.
+   *  The probe is one network call (ls-remote on the mapped branch) compared against
+   *  the recorded baseline — no fetch, no vault reads, no vault writes, no git work.
+   *  Remote tip moved → `newRemoteSha` is set and the caller must run the FULL pass
+   *  (which does fetch + merge + commit/push as normal). Tip unchanged → `pull:
+   *  "unchanged"`, `push: false`, nothing recorded. Any anomaly (missing clone,
+   *  missing branch, probe error) falls back to the full pass, which self-heals.
+   *  Battery: a frequent idle poll costs one HEAD-lookup HTTP round trip, not a
+   *  fetch + per-file verification sweep. */
+  remoteCheckOnly?: boolean;
 }
 
 /** Result of one sync pass for a mapping. */
@@ -255,6 +265,14 @@ export interface SyncResult {
   /** ADDITIVE (S03): reason when kind is "blocked" (dirty/unpushed legacy clone,
    *  cross-process lock). Recoverable — never auto-reset. */
   blockedReason?: string;
+  /** ADDITIVE (R05): true when this result came from the cheap remote-only probe
+   *  (no fetch/merge/commit/push ran). The caller must NOT record pull state from
+   *  it; only `remoteChanged` is meaningful. */
+  checkOnly?: boolean;
+  /** ADDITIVE (R05): for a `checkOnly` result — true when the remote tip differs
+   *  from the recorded baseline (or the probe couldn't be made), so the caller
+   *  should run the FULL pass; false = remote tip unchanged since last sync. */
+  remoteChanged?: boolean;
 }
 
 export class CloneManager {
@@ -772,6 +790,58 @@ export class CloneManager {
       providerId: mapping.providerId, repoId: mapping.repoRef ?? repo.id, branch,
       canonicalRemote: canonicalizeRemote(repo.httpUrlToRepo),
     }, this.obsidianConfig);
+    // R05: remote-only probe — the frequent idle poll's job is to know whether the
+    // REMOTE moved. One network call (ls-remote, the same shape the empty-remote
+    // first-sync check already uses) against the mapped branch; compared to the
+    // recorded baseline (what the last full pass last synced to). No fetch, no
+    // clone, no vault I/O — battery stays flat while the check runs every tick.
+    // The FULL pass then does the actual work (fetch + merge + commit/push), and
+    // only when local work is pending OR the remote moved.
+    if (opts.remoteCheckOnly) {
+      if (base === "") {
+        // No baseline yet (never synced): the probe has nothing to compare —
+        // let the full pass handle it (first sync).
+        return {
+          mappingId: mapping.id, pull: "none", push: false, needsConflictResolution: false,
+          conflicts: [], renames: [], kind: "idle",
+          counts: { publish: 0, apply: 0, deferred: 0, conflicted: 0 },
+          checkOnly: true, remoteChanged: true,
+        };
+      }
+      try {
+        const heads = await c.lsRemoteHeads();
+        const wanted = `refs/heads/${branch}`;
+        const line = heads.find((h) => h.endsWith(`\t${wanted}`));
+        if (!line) {
+          // Branch missing on the remote (deleted/renamed upstream?): the full
+          // pass reports it precisely (and self-heals the first-sync path).
+          return {
+            mappingId: mapping.id, pull: "none", push: false, needsConflictResolution: false,
+            conflicts: [], renames: [], kind: "idle",
+            counts: { publish: 0, apply: 0, deferred: 0, conflicted: 0 },
+            checkOnly: true, remoteChanged: true,
+          };
+        }
+        const remoteSha = line.split("\t")[0]?.trim();
+        const changed = !!remoteSha && remoteSha !== base;
+        return {
+          mappingId: mapping.id, pull: "none", push: false, needsConflictResolution: false,
+          conflicts: [], renames: [], kind: "idle",
+          counts: { publish: 0, apply: 0, deferred: 0, conflicted: 0 },
+          checkOnly: true, remoteChanged: changed,
+          newRemoteSha: changed ? remoteSha : undefined,
+        };
+      } catch {
+        // Probe failed (network blip, auth hiccup, not cloned yet, ...): fall
+        // back to the full pass, which fetches and self-heals or reports.
+        return {
+          mappingId: mapping.id, pull: "none", push: false, needsConflictResolution: false,
+          conflicts: [], renames: [], kind: "idle",
+          counts: { publish: 0, apply: 0, deferred: 0, conflicted: 0 },
+          checkOnly: true, remoteChanged: true,
+        };
+      }
+    }
     const previous = this.syncs.reconciliation?.(mapping.id);
     const identityChanged = previous !== undefined && previous.fingerprint !== fingerprint;
     const reconciliation = this.vaultMirror && this.syncs.recordReconciliation

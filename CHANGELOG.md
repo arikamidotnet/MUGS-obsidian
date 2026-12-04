@@ -2,6 +2,31 @@
 
 Version highlights for each published GitHub release, newest first. Installable assets live on the [Releases page](https://github.com/arikamidotnet/MUGS-obsidian/releases).
 
+## 0.4.32 highlights
+
+- **Sync cadence: frequent remote checks, push only on change.** Automatic
+  ticks now split into a *check* and a *pass*. Each "Check for changes" tick
+  runs a cheap remote-tip probe (one `ls-remote` per mapping — no fetch, no
+  vault reads/writes, no commit) and decides the remote moved. The FULL pass
+  (fetch + merge + commit/push) runs only when there is actual work: a local
+  vault change, pending operations, open conflicts, a remote tip move the probe
+  saw, or the first pass after startup. Idle machines now cost one HTTP
+  round-trip per mapping per check interval instead of a full fetch +
+  per-file verification sweep, and a remote edit triggers a full pass
+  immediately instead of waiting for local dirt.
+- **Fix: `.obsidian` config sync now actually moves files.** Obsidian's
+  `vault.getFiles()` never lists dot-folders, so the vault mirror could not see
+  any `.obsidian/` content and `listable()` rejected every dot-folder path —
+  enabling "config sync" changed nothing on a real device (tests passed only
+  because their fake mirrors listed dot-folders). The mirror now walks
+  `.obsidian/` via `adapter.list` when config sync is enabled, `listable`
+  agrees, and the scheduler stats the vault-wide entries each tick (Obsidian
+  fires no vault events for `.obsidian/`) so a local config edit reaches a pass.
+  Personal entries and the plugin's own `data.json` stay local as before.
+- **Note:** with a shorter "Check for changes" interval, checks are frequent
+  and cheap; the full pass still runs at the same cadence whenever work is
+  pending.
+
 ## 0.4.31 highlights
 
 - **Fix: GitLab OAuth commits no longer attributed to `oauth2`.** GitLab
