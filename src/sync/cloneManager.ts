@@ -1228,11 +1228,18 @@ export class CloneManager {
       .filter(({ repoPath }) => !(held?.has(repoPath) ?? false));
     status?.(`first sync: uploading vault (${uploads.length} files)`);
     // Additive: remote-only files are kept — no deletions during a push-first init.
+    // Record each uploaded file's (mtime,size) fingerprint so the steady-state
+    // scheduler has a baseline for THIS init. Without it every listed file reads
+    // as "dirty" on the next tick (a missing snapshot entry is the safe direction
+    // for the engine's skip rule, but it makes fullPassWarranted() true forever
+    // after a push-first init — the "pending … attempting" loop).
+    const fingerprints: Record<string, [number, number]> = {};
     let skippedUploads = 0;
+    const mirror = this.vaultMirror; // local: property narrowing is lost across await
     for (const { rel, repoPath } of uploads) {
       let content: string;
       try {
-        content = await this.vaultMirror!.read(mapping.localFolder, rel);
+        content = await mirror!.read(mapping.localFolder, rel);
       } catch (err) {
         // One unreadable file must not abort the whole init — skip it.
         console.warn("MUGS: skipping unreadable vault file during first-sync push:", rel, err);
@@ -1243,6 +1250,15 @@ export class CloneManager {
       await this.workingTree?.writeFile(absPath, content);
       if (this.workingTree?.readFile && !await this.verifyCloneWrite(c, absPath, content)) {
         throw new Error("first-sync clone write could not be verified");
+      }
+      const stat = mirror?.stat;
+      if (stat) {
+        try {
+          const st = await stat(mapping.localFolder, rel);
+          if (st) fingerprints[rel] = [st.mtime, st.size];
+        } catch {
+          // unreadable -> no baseline (the safe direction: re-verify next pass)
+        }
       }
     }
 
@@ -1271,6 +1287,8 @@ export class CloneManager {
     const newHead = await c.currentHead();
     this.syncs.recordPush(mapping.id, newHead, committer);
     this.syncs.recordPull(mapping.id, newHead);
+    // Baseline the per-file fingerprint snapshot (see the loop above).
+    this.syncs.recordContentSnapshot?.(mapping.id, fingerprints);
     // E03: populated is set ONLY on real correspondence — every in-scope vault file
     // actually reached the remote. Skipped (unreadable/held) uploads leave the vault
     // and remote divergent, so the flag stays unset and deletions stay disabled.

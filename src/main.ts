@@ -1486,12 +1486,9 @@ export default class MugsPlugin extends Plugin {
     const cfg = settings.sync.obsidianConfig;
     if (!cfg?.enabled) return false;
     const adapter = this.app.vault.adapter as unknown as {
-      getBasePath?(): string;
       stat?(p: string): Promise<{ mtime: number; size: number } | null>;
     };
     if (typeof adapter.stat !== "function") return false;
-    let base = "";
-    try { base = adapter.getBasePath?.() ?? ""; } catch { return false; }
     for (const m of settings.mappings) {
       const rels = await this.obsidianSyncableRels(m, cfg);
       if (rels.length === 0) continue;
@@ -1499,7 +1496,7 @@ export default class MugsPlugin extends Plugin {
       const snap = ls?.contentSnapshot;
       const lastDone = ls ? Math.max(ls.lastPullAt ?? 0, ls.lastPushAt ?? 0) : 0;
       for (const rel of rels) {
-        const fp: [number, number] | undefined = await this.obsidianStat(base, rel);
+        const fp: [number, number] | undefined = await this.obsidianStat(rel);
         if (!dirtyAgainstSnapshot([{ path: rel, fp }], snap, lastDone)) continue;
         // Changed (or missing) since the last pass:
         return true;
@@ -1531,13 +1528,17 @@ export default class MugsPlugin extends Plugin {
     return out;
   }
 
-  private async obsidianStat(base: string, rel: string): Promise<[number, number] | undefined> {
+  /** Stat a vault-relative path. Uses the SAME vault-relative convention the
+   *  vaultMirror's own stat/read/write use (adapter.stat(vaultPath(...))) — NOT an
+   *  absolute path, which the real Obsidian adapter resolves inconsistently and
+   *  which would make fp undefined (every .obsidian file reads "dirty" forever). */
+  private async obsidianStat(rel: string): Promise<[number, number] | undefined> {
     const adapter = this.app.vault.adapter as unknown as {
       stat?(p: string): Promise<{ mtime: number; size: number } | null>;
     };
     if (typeof adapter.stat !== "function") return undefined;
     try {
-      const st = await adapter.stat(`${base}/${rel}`);
+      const st = await adapter.stat(rel);
       return st ? [st.mtime, st.size] : undefined;
     } catch {
       return undefined;

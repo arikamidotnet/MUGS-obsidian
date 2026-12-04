@@ -2,6 +2,24 @@
 
 Version highlights for each published GitHub release, newest first. Installable assets live on the [Releases page](https://github.com/arikamidotnet/MUGS-obsidian/releases).
 
+## 0.4.34 highlights
+
+- **Fix: "pending … attempting" loop after a push-first first sync.** The
+  push-first (empty-remote) init recorded the sync baseline but never the
+  per-file fingerprint snapshot, so the scheduler's config-change check read
+  every `.obsidian/` file as "changed" forever — forcing a full pass on every
+  tick. `firstSyncPush` now baselines the snapshot.
+- **Fix: the scheduler's `.obsidian/` change check stat'd files with absolute
+  paths** instead of the vault-relative convention the rest of the sync mirror
+  uses — on real devices the stat failed silently and every config file read as
+  dirty on every tick. Now vault-relative, matching the mirror.
+- **New: battle-test suite** (`main.battle.test.ts`) driving the REAL plugin
+  sync path — real `vaultMirror()` (including the production dot-folder
+  `getFiles()` behavior that hand-rolled test mirrors never had), real git,
+  two simulated devices, remote-change detection, conflict surfacing, and the
+  retry-storm guard against a genuinely unreachable remote. It is what caught
+  both fixes above.
+
 ## 0.4.33 highlights
 
 - **Fix: "failed on api … pending … attempting" retry storm.** The 0.4.32
