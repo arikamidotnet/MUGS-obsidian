@@ -289,6 +289,86 @@ describe("battle — real plugin sync path (real vaultMirror + real git)", () =>
     expect(tree).not.toContain("pixel.png");
   });
 
+  it("field-merge: theme + shared app keys sync across devices, personal keys (baseFontSize) stay per-device, repo stores ONLY shared keys", async () => {
+    const vaultA = join(base, "vaultA");
+    const vaultB = join(base, "vaultB");
+    mkdirSync(vaultA, { recursive: true });
+    mkdirSync(vaultB, { recursive: true });
+    // A and B share the same shared keys, but each has a DIFFERENT personal
+    // baseFontSize. app.json likewise: shared behavior keys identical, personal
+    // spellcheck differs.
+    const appearanceA = { baseFontSize: 17, theme: "light", cssTheme: "Minimal" };
+    const appearanceB = { baseFontSize: 22, theme: "light", cssTheme: "Minimal" };
+    const appA = { useMarkdownLinks: true, trashOption: "local", spellcheck: true, readableLineLength: 70 };
+    const appB = { useMarkdownLinks: true, trashOption: "local", spellcheck: false, readableLineLength: 90 };
+    const obsA = join(vaultA, ".obsidian");
+    const obsB = join(vaultB, ".obsidian");
+    mkdirSync(obsA, { recursive: true });
+    mkdirSync(obsB, { recursive: true });
+    writeFileSync(join(obsA, "appearance.json"), JSON.stringify(appearanceA, null, 2));
+    writeFileSync(join(obsA, "app.json"), JSON.stringify(appA, null, 2));
+    writeFileSync(join(obsB, "appearance.json"), JSON.stringify(appearanceB, null, 2));
+    writeFileSync(join(obsB, "app.json"), JSON.stringify(appB, null, 2));
+
+    const A = await makeDevice(vaultA, remotePlain, "fmA", { configEnabled: true });
+    await fullSync(A); // push-first: A's shared projection is the remote baseline
+
+    // The remote holds ONLY the shared keys — the personal baseFontSize /
+    // spellcheck / readableLineLength must never leave the machine.
+    const showRemote = (path: string): unknown => {
+      const scratch = join(base, `show-${Math.random().toString(36).slice(2)}`);
+      hermeticExecSync(`git clone -q "${remotePlain}" "${scratch}"`);
+      const content = hermeticExecSync(`git -C "${scratch}" show HEAD:${path}`).toString();
+      rmSync(scratch, { recursive: true, force: true });
+      return JSON.parse(content);
+    };
+    expect(showRemote(".obsidian/appearance.json")).toEqual({ theme: "light", cssTheme: "Minimal" });
+    expect(showRemote(".obsidian/app.json")).toEqual({ useMarkdownLinks: true, trashOption: "local" });
+
+    // B syncs: receives the shared projection, keeps its own personal keys.
+    const B = await makeDevice(vaultB, remotePlain, "fmB", { configEnabled: true });
+    await fullSync(B);
+    const bAppearance = JSON.parse(readFileSync(join(obsB, "appearance.json"), "utf8"));
+    const bApp = JSON.parse(readFileSync(join(obsB, "app.json"), "utf8"));
+    expect(bAppearance.baseFontSize).toBe(22); // personal, preserved
+    expect(bAppearance.theme).toBe("light");
+    expect(bApp.spellcheck).toBe(false); // personal, preserved
+    expect(bApp.readableLineLength).toBe(90); // personal (per screen), preserved
+    expect(A.store.getConflicts("map-fmA")).toEqual([]);
+    expect(B.store.getConflicts("map-fmB")).toEqual([]);
+
+    // Steady state after convergence: nothing is pending on either device.
+    expect(await A.fullPassWarranted()).toBe(false);
+    expect(await B.fullPassWarranted()).toBe(false);
+
+    // A switches the theme (a shared key). A's personal baseFontSize is untouched.
+    const appearanceA2 = { ...appearanceA, theme: "dark" };
+    writeFileSync(join(obsA, "appearance.json"), JSON.stringify(appearanceA2, null, 2));
+    const lsNow = A.store.getSettings().lastSync["map-fmA"];
+    const editMtime = (lsNow?.lastPullAt ?? Date.now()) + 1;
+    utimesSync(join(obsA, "appearance.json"), new Date(editMtime), new Date(editMtime));
+    await fullSync(A);
+
+    // B receives the new theme; its personal keys are STILL intact.
+    await fullSync(B);
+    const bAppearance2 = JSON.parse(readFileSync(join(obsB, "appearance.json"), "utf8"));
+    expect(bAppearance2.theme).toBe("dark"); // shared change propagated
+    expect(bAppearance2.baseFontSize).toBe(22); // personal preserved
+    expect(bAppearance2.cssTheme).toBe("Minimal");
+
+    // A is unchanged by the round trip: personal key intact, theme is dark.
+    const aAppearance2 = JSON.parse(readFileSync(join(obsA, "appearance.json"), "utf8"));
+    expect(aAppearance2).toEqual({ baseFontSize: 17, theme: "dark", cssTheme: "Minimal" });
+
+    // After the shared change lands on both sides, there is NO pending loop:
+    // both devices converge to the same shared state and the scheduler is quiet.
+    await fullSync(A);
+    await fullSync(B);
+    expect(await A.fullPassWarranted()).toBe(false);
+    expect(await B.fullPassWarranted()).toBe(false);
+    expect(showRemote(".obsidian/appearance.json")).toEqual({ theme: "dark", cssTheme: "Minimal" });
+  });
+
   it("a local .obsidian edit (no vault events) is detected by the scheduler, pushed, and received by the peer — without a false-positive pending loop", async () => {
     const vaultA = join(base, "vaultA");
     const vaultB = join(base, "vaultB");

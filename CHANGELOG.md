@@ -2,6 +2,15 @@
 
 Version highlights for each published GitHub release, newest first. Installable assets live on the [Releases page](https://github.com/arikamidotnet/MUGS-obsidian/releases).
 
+## 0.4.35 highlights
+
+- **New: field-merge for `.obsidian/` settings files — shared team state syncs, personal keys stay yours.** `appearance.json`, `settings.json` (legacy theme home) and `app.json` now sync at the KEY level instead of the whole file:
+  - `appearance.json` / `settings.json`: the active theme, css theme override and accent color are shared; `baseFontSize`, font families and other per-user UI prefs stay local to each device and are never pushed or clobbered.
+  - `app.json`: link style, auto-update of links, the trash convention and the attachment folder are shared; language, spellcheck, line length and the other per-user prefs stay local.
+  - The repo stores ONLY the shared keys of these files — your personal settings never leave the machine, and a teammate's personal keys can never overwrite yours. Both devices keep their own `baseFontSize` while the theme still propagates (battle-tested end-to-end).
+  - These files merge per-key (a line-diff3 merge of two independently-edited JSON objects manufactures spurious conflicts — proven and avoided). Conflicts are still surfaced per key, never guessed; a forced resolution ("ours"/"theirs"/"both") stays valid JSON.
+  - The default classification of these three files flips from personal to vault-wide (the field-merge is what keeps the personal keys local; toggling a file off in settings still excludes it entirely). Each plugin's `data.json` remains personal — no change.
+
 ## 0.4.34 highlights
 
 - **Fix: "pending … attempting" loop after a push-first first sync.** The

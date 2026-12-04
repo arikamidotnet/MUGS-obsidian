@@ -18,7 +18,14 @@ import type { ObsidianConfigPolicy, ObsidianEntryPolicy } from "../types";
  * are tunable in settings and overlaid by any user-provided `config.entries`.
  */
 export const DEFAULT_OBSIDIAN_ENTRIES: ObsidianEntryPolicy[] = [
-  { path: "settings.json", scope: "personal" },
+  // Field-merged settings files: the WHOLE file is vault-wide (toggling it off
+  // excludes it from sync entirely), but only the SHARED keys in SHARED_KEYS
+  // actually cross devices — personal keys stay local via the field-merge
+  // projection, so e.g. `baseFontSize` never syncs even though settings.json
+  // is vault-wide.
+  { path: "settings.json", scope: "vault-wide" },
+  { path: "appearance.json", scope: "vault-wide" },
+  { path: "app.json", scope: "vault-wide" },
   { path: "core.json", scope: "personal" },
   { path: "workspace.json", scope: "personal" },
   { path: "recent-files.json", scope: "personal" },

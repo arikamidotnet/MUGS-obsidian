@@ -21,12 +21,13 @@ export interface ObsidianCategory {
 
 /** Known top-level path → category definition (Obsidian-Sync-style groups). */
 const CATEGORY_BY_PATH: Record<string, Omit<ObsidianCategory, "paths">> = {
-  "settings.json": { id: "main", title: "Main settings", description: "Editor, files & links, and general settings." },
+  "settings.json": { id: "main", title: "Main settings", description: "Theme + shared app settings sync; personal keys stay local." },
+  "appearance.json": { id: "appearance", title: "Appearance settings", description: "Active theme + accent color sync; fonts/size stay local." },
+  "app.json": { id: "main", title: "Main settings", description: "Shared app behavior syncs; per-user prefs stay local." },
   "core.json": { id: "main", title: "Main settings", description: "Core editor and interface defaults." },
   "workspace.json": { id: "personal", title: "Personal state", description: "Open files and windows (local to each user)." },
   "recent-files.json": { id: "personal", title: "Personal state", description: "Recently opened files (local to each user)." },
   "keymaps.json": { id: "hotkeys", title: "Hotkeys", description: "Custom hotkey mappings." },
-  "appearance.json": { id: "appearance", title: "Appearance settings", description: "Dark mode, theme, and font options." },
   "global.css": { id: "appearance", title: "Appearance settings", description: "Global custom CSS." },
   "themes": { id: "themes", title: "Themes and snippets", description: "Downloaded themes and CSS snippets." },
   "snippets": { id: "themes", title: "Themes and snippets", description: "CSS snippets applied to the vault." },

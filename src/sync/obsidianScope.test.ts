@@ -40,9 +40,14 @@ describe("shouldSyncObsidianPath — default classification (enabled)", () => {
     expect(shouldSyncObsidianPath(".obsidian/global.css", c)).toBe(true);
   });
 
-  it("keeps personal entries local-only (settings/core/workspace/recent-files/keymaps)", () => {
-    for (const top of ["settings.json", "core.json", "workspace.json", "recent-files.json", "keymaps.json"]) {
+  it("keeps personal entries local-only (core/workspace/recent-files/keymaps)", () => {
+    for (const top of ["core.json", "workspace.json", "recent-files.json", "keymaps.json"]) {
       expect(shouldSyncObsidianPath(`.obsidian/${top}`, c)).toBe(false);
+    }
+    // Field-merged settings files are vault-wide at the file level (only their
+    // SHARED keys cross devices — personal keys stay local via the projection).
+    for (const top of ["settings.json", "appearance.json", "app.json"]) {
+      expect(shouldSyncObsidianPath(`.obsidian/${top}`, c)).toBe(true);
     }
   });
 
@@ -91,7 +96,7 @@ describe("effectiveObsidianEntries — defaults overlaid by config", () => {
       enabled: true,
       entries: [{ path: "themes", scope: "personal" }],
     }));
-    expect(effective.get("settings.json")?.scope).toBe("personal");
+    expect(effective.get("settings.json")?.scope).toBe("vault-wide"); // field-merged: file is shared, personal keys stay local
     expect(effective.get("themes")?.scope).toBe("personal"); // user override wins
     expect(effective.has("snippets")).toBe(true); // default still present
   });
@@ -162,7 +167,7 @@ describe("path helpers", () => {
   it("classifies known vs unknown top-level entries", () => {
     const c = config({ enabled: true });
     expect(classifyObsidianEntry("themes", c)).toBe("vault-wide");
-    expect(classifyObsidianEntry("settings.json", c)).toBe("personal");
+    expect(classifyObsidianEntry("settings.json", c)).toBe("vault-wide"); // field-merged
     expect(classifyObsidianEntry("mystery", c)).toBe("personal");
   });
 });

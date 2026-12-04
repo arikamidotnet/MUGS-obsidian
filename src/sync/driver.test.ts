@@ -1127,11 +1127,11 @@ describe("syncAllMappings — .obsidian/ scope gating (Area 9)", () => {
     const workingTree: WorkingTreeWriter = { writeFile: (p, c) => { writes.push([p, c]); return Promise.resolve(); } };
     const { runner } = makeRunner({
       head: "L1", remote: "R1", ancestor: false, cloned: true, // diverged, non-overlapping -> clean merge
-      changedPaths: [".obsidian/themes/x.css", ".obsidian/settings.json"],
+      changedPaths: [".obsidian/themes/x.css", ".obsidian/workspace.json"],
       showMap: {
-        M0: { ".obsidian/themes/x.css": J(["a", "b", "c"]), ".obsidian/settings.json": J(["p", "q", "r"]) },
-        HEAD: { ".obsidian/themes/x.css": J(["A", "b", "c"]), ".obsidian/settings.json": J(["P", "q", "r"]) },
-        "origin/main": { ".obsidian/themes/x.css": J(["a", "b", "C"]), ".obsidian/settings.json": J(["p", "Q", "r"]) },
+        M0: { ".obsidian/themes/x.css": J(["a", "b", "c"]), ".obsidian/workspace.json": J(["p", "q", "r"]) },
+        HEAD: { ".obsidian/themes/x.css": J(["A", "b", "c"]), ".obsidian/workspace.json": J(["P", "q", "r"]) },
+        "origin/main": { ".obsidian/themes/x.css": J(["a", "b", "C"]), ".obsidian/workspace.json": J(["p", "Q", "r"]) },
       },
     });
     const { accessor } = spyAccessor(""); // unpushed -> rebase, clean merge
@@ -1147,7 +1147,10 @@ describe("syncAllMappings — .obsidian/ scope gating (Area 9)", () => {
       // Enabled with no user overrides -> default personal/vault-wide classification.
       obsidianConfig: { enabled: true, entries: [] },
     });
-    // Only the vault-wide theme is merged/written; personal settings.json stays local.
+    // Only the vault-wide theme is merged/written; personal workspace.json stays
+    // local. (settings.json/appearance.json/app.json are field-merged and are
+    // vault-wide at the file level — a personal entry like workspace.json is the
+    // correct example of "stays local" here.)
     expect(writes).toEqual([[`${idDir("obs")}/.obsidian/themes/x.css`, J(["A", "b", "C"])]]);
   });
 

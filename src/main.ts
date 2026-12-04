@@ -51,6 +51,7 @@ import type { VaultMirror, WorkingTreeWriter } from "./sync/cloneManager";
 import { cloneDir, isSnapshotStale } from "./sync/cloneManager";
 import { repoToVaultPath } from "./sync/mirror";
 import { isProtectedMugsPath, shouldSyncObsidianPath } from "./sync/obsidianScope";
+import { fieldMergeFileForPath, projectSharedKeys, mergeIntoLocal, parseSettingsObject } from "./sync/obsidianFieldMerge";
 import { normalizeVaultPath } from "./schema";
 import { EditorOpenGuard } from "./sync/editorOpen";
 import { FileSystemTrashStore } from "./sync/trash";
@@ -1005,6 +1006,13 @@ export default class MugsPlugin extends Plugin {
         return false;
       }
     };
+    /** Raw vault read (adapter), no projection — the field-merge wrapper reads the
+     *  full local file so it can preserve personal keys. */
+    const rawRead = async (folder: string, rel: string): Promise<string> => {
+      const p = vaultPath(folder, rel);
+      await assertSafeAdapterPath(adapter.getBasePath?.() ?? "", p);
+      return adapter.read(p);
+    };
     return {
       list: async (folder) => {
         const root = rootOf(folder);
@@ -1027,13 +1035,26 @@ export default class MugsPlugin extends Plugin {
         return rels;
       },
       read: async (folder, rel) => {
-        const p = vaultPath(folder, rel);
-        await assertSafeAdapterPath(adapter.getBasePath?.() ?? "", p);
-        return adapter.read(p);
+        const fm = fieldMergeFileForPath(rel);
+        const raw = await rawRead(folder, rel);
+        // Field-merge files expose only their shared keys to the engine (personal
+        // keys never enter the merge or the repo). A file that is valid JSON but NOT
+        // an object (e.g. an array) has no shared keys -> empty projection (it still
+        // merges cleanly, local content preserved). A file that is UNPARSEABLE (or
+        // unreadable) has no valid projection -> throw so the engine BLOCKS that file
+        // (fail-safe: never publish from a corrupt file, never clobber it).
+        if (fm) {
+          const parsed = parseSettingsObject(raw);
+          if (!parsed.ok) throw new Error(`settings file is not parseable: ${rel}`);
+          const projection = projectSharedKeys(fm, raw);
+          return projection ?? "{}";
+        }
+        return raw;
       },
       exists: async (folder, rel) => adapter.exists(vaultPath(folder, rel)),
       write: async (folder, rel, content) => {
         const p = vaultPath(folder, rel);
+        const fm = fieldMergeFileForPath(rel);
         await assertSafeAdapterPath(adapter.getBasePath?.() ?? "", p);
         const parent = p.slice(0, p.lastIndexOf("/"));
         if (parent) {
@@ -1046,6 +1067,15 @@ export default class MugsPlugin extends Plugin {
         markInternal(p);
         await assertSafeAdapterPath(adapter.getBasePath?.() ?? "", p);
         if (!this.editorOpen.isWriteSafe(p)) throw new Error("file opened during sync; write deferred");
+        // Field-merge files: `content` is the shared projection; merge it into the
+        // FULL local file so personal keys survive. read() re-projects (same shared
+        // keys) so the engine's byte-exact read-back still sees `content`.
+        if (fm) {
+          let local: string | undefined;
+          try { local = await rawRead(folder, rel); } catch { local = undefined; }
+          await adapter.write(p, mergeIntoLocal(fm, local, content));
+          return;
+        }
         await adapter.write(p, content);
       },
       remove: async (folder, rel) => {
@@ -1276,6 +1306,15 @@ export default class MugsPlugin extends Plugin {
         this.internalWritePaths.add(p);
         await assertSafeAdapterPath(basePath, p);
         if (!this.editorOpen.isWriteSafe(p)) throw new Error("file is open — close it and resolve again");
+        // A resolved field-merge winner is a shared projection; merge it into the
+        // FULL local file so personal keys survive (a raw write would clobber them).
+        const fm = fieldMergeFileForPath(p);
+        if (fm) {
+          let local: string | undefined;
+          try { local = await adapter.read(p); } catch { local = undefined; }
+          await adapter.write(p, mergeIntoLocal(fm, local, content));
+          return;
+        }
         await adapter.write(p, content);
       },
       readFile: async (absPath) => {
