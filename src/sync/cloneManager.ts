@@ -273,6 +273,11 @@ export interface SyncResult {
    *  from the recorded baseline (or the probe couldn't be made), so the caller
    *  should run the FULL pass; false = remote tip unchanged since last sync. */
   remoteChanged?: boolean;
+  /** ADDITIVE (R05): for a `checkOnly` result — true when the probe itself failed
+   *  (network/auth/not-cloned). The remote is UNREACHABLE, not moved: the caller
+   *  must NOT run a full pass (it would re-hit the failing endpoint), and should
+   *  back off instead. */
+  probeFailed?: boolean;
 }
 
 export class CloneManager {
@@ -808,6 +813,20 @@ export class CloneManager {
           checkOnly: true, remoteChanged: true,
         };
       }
+      // A missing or dangling clone can't be probed, but that is NOT "remote
+      // unreachable" — it means the local state is gone (user cleared
+      // .mugs-clones, disk hiccup, interrupted clone). The full pass re-clones
+      // (isClonedWith is false → clone). Escalate so it self-heals; reporting
+      // probeFailed here would back off forever and never rebuild the clone.
+      // isClonedWith is two local rev-parse calls — no network.
+      if (!(await this.isClonedWith(dir, baseForDir))) {
+        return {
+          mappingId: mapping.id, pull: "none", push: false, needsConflictResolution: false,
+          conflicts: [], renames: [], kind: "idle",
+          counts: { publish: 0, apply: 0, deferred: 0, conflicted: 0 },
+          checkOnly: true, remoteChanged: true,
+        };
+      }
       try {
         const heads = await c.lsRemoteHeads();
         const wanted = `refs/heads/${branch}`;
@@ -832,13 +851,17 @@ export class CloneManager {
           newRemoteSha: changed ? remoteSha : undefined,
         };
       } catch {
-        // Probe failed (network blip, auth hiccup, not cloned yet, ...): fall
-        // back to the full pass, which fetches and self-heals or reports.
+        // Clone exists but the remote is unreachable (network blip, 401/429,
+        // auth hiccup). This is "remote UNREACHABLE", NOT "remote moved" —
+        // escalating to a full pass here would just re-hit the same failing
+        // endpoint on every tick (a retry storm). Report probeFailed instead:
+        // the scheduler backs off, and a full pass still runs whenever there is
+        // local work (dirtySince) or a fresh event bypasses the window.
         return {
           mappingId: mapping.id, pull: "none", push: false, needsConflictResolution: false,
           conflicts: [], renames: [], kind: "idle",
           counts: { publish: 0, apply: 0, deferred: 0, conflicted: 0 },
-          checkOnly: true, remoteChanged: true,
+          checkOnly: true, remoteChanged: false, probeFailed: true,
         };
       }
     }

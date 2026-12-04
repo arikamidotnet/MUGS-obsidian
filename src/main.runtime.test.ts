@@ -460,4 +460,109 @@ describe("MugsPlugin runtime (E05) — realistic stubs + fake timers", () => {
     p.app.vault.adapter.stat = async () => ({ mtime: 1000, size: 10 });
     expect(await p.fullPassWarranted()).toBe(false);
   });
+
+  it("an active backoff suppresses BOTH the probe and the full pass (no retry storm)", async () => {
+    const p = new (await loadPlugin())();
+    p.store = {
+      getSettings: () => ({
+        sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: false, entries: [] } },
+        mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+        lastSync: { m: { status: "pending", pendingOps: [{ path: "a.md", state: "pending", baseRef: "r" }] } },
+      }),
+      getConflicts: () => [],
+    };
+    p.startupUncertain = false;
+    p.dirtySince = undefined;
+    p.backoffUntil = Date.now() + 60_000; // backoff active
+    const probe = vi.fn(async () => true);
+    p.executeSync = probe;
+    p.runSync = vi.fn(async () => {});
+    // Even with durable pendingOps (a "pending … attempting" signal), the backoff
+    // window must stop the tick from running either a full pass or the probe —
+    // that is what turns a failing API into a tight retry loop.
+    await p.tickSync();
+    expect(p.runSync).not.toHaveBeenCalled();
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("a fresh local edit (dirtySince) bypasses the active backoff", async () => {
+    const p = new (await loadPlugin())();
+    p.store = {
+      getSettings: () => ({
+        sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: false, entries: [] } },
+        mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+        lastSync: {},
+      }),
+      getConflicts: () => [],
+    };
+    p.startupUncertain = false;
+    p.dirtySince = Date.now();
+    p.backoffUntil = Date.now() + 60_000;
+    p.runSync = vi.fn(async () => {});
+    const probe = vi.fn(async () => true);
+    p.executeSync = probe;
+    await p.tickSync();
+    // The user's new work always gets a pass, even mid-backoff.
+    expect(p.runSync).toHaveBeenCalledWith(true);
+    expect(probe).not.toHaveBeenCalled();
+  });
+
+  it("a probe that fails to reach the remote backs off and does NOT force a full pass", async () => {
+    const p = new (await loadPlugin())();
+    p.store = {
+      getSettings: () => ({
+        sync: { paused: false, intervalSeconds: 300, obsidianConfig: { enabled: false, entries: [] } },
+        mappings: [{ id: "m", label: "m", localFolder: ".", remotePath: "", providerId: "c", direction: "push-pull" }],
+        lastSync: {},
+      }),
+      getConflicts: () => [],
+    };
+    // The remote is unreachable: the probe reports probeFailed.
+    p.performProbePass = vi.fn(async () => [{
+      mappingId: "m", label: "m", status: "ok", kind: "idle", checkOnly: true, remoteChanged: false, probeFailed: true,
+    }]);
+    p.runSync = vi.fn(async () => {});
+    await p.executeSync(true, undefined, false, true);
+    // Backed off (window set), and crucially NO full pass queued (that was the storm).
+    expect(p.backoffUntil).toBeTypeOf("number");
+    expect(p.queuedSync).toBe(false);
+    expect(p.runSync).not.toHaveBeenCalled();
+  });
+});
+
+describe("backoff + probe verdict (pure, R05 retry-storm guard)", () => {
+  // main.ts cannot be statically imported: its module graph loads `obsidian` and
+  // the file's document/window shims are installed at runtime (see loadPlugin),
+  // so the module is imported after setup, same as the rest of this file.
+  it("backoffMs doubles from the base and caps", async () => {
+    const { backoffMs } = await import("./main");
+    expect(backoffMs(0)).toBe(0);
+    expect(backoffMs(1)).toBe(30_000);
+    expect(backoffMs(2)).toBe(60_000);
+    expect(backoffMs(3)).toBe(120_000);
+    expect(backoffMs(10)).toBe(15 * 60_000); // capped, not 30_000*512
+  });
+
+  it("probeVerdict: a provider skip (401/429/network) is a failure", async () => {
+    const { probeVerdict } = await import("./main");
+    expect(probeVerdict([{ status: "skipped", reason: "provider API 401 error paginating (https://api.github.com/user/repos)" }]).kind).toBe("failure");
+    expect(probeVerdict([{ status: "skipped", reason: "provider API 429 error paginating (https://api.github.com/user/repos)" }]).kind).toBe("failure");
+  });
+
+  it("probeVerdict: a probeFailed outcome is a failure", async () => {
+    const { probeVerdict } = await import("./main");
+    expect(probeVerdict([{ status: "ok", checkOnly: true, remoteChanged: false, probeFailed: true }]).kind).toBe("failure");
+  });
+
+  it("probeVerdict: a reached mapping whose tip moved is changed", async () => {
+    const { probeVerdict } = await import("./main");
+    expect(probeVerdict([{ status: "ok", checkOnly: true, remoteChanged: true }]).kind).toBe("changed");
+  });
+
+  it("probeVerdict: all idle + reached is idle+reset; all locally-skipped is idle+no-reset", async () => {
+    const { probeVerdict } = await import("./main");
+    expect(probeVerdict([{ status: "ok", checkOnly: true, remoteChanged: false }])).toEqual({ kind: "idle", reset: true });
+    // A local skip (missing token) is not a failure but proves nothing about the remote.
+    expect(probeVerdict([{ status: "skipped", reason: "missing token" }])).toEqual({ kind: "idle", reset: false });
+  });
 });

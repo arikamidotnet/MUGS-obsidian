@@ -58,7 +58,7 @@ import { toAdapterPath } from "./sync/adapterPath";
 import { createConflictResolver } from "./runtime/conflictResolver";
 import { acquireCloneLock } from "./runtime/cloneLock";
 import { assertSafeAdapterPath, isMissingFile } from "./runtime/pathSafety";
-import { advisoryNotices, buildStatusReport } from "./runtime/statusReport";
+import { advisoryNotices, buildStatusReport, isProviderLevelFailure } from "./runtime/statusReport";
 import type { PendingOperation, FileConflict } from "./types";
 import type { ConflictDataSource, ConflictQuery, ConflictResolutionQuery, ConflictResolutionResult } from "./ui/dataSources";
 import { MCP_SERVER_NAME } from "./mcp/server";
@@ -90,6 +90,53 @@ const EVENT_DEBOUNCE_MS = 20_000;
 /** Short coalesce window so bursts coalesce but a sync triggers within a short delay,
  *  not gated behind the full long debounce or the poll interval (per contract E05). */
 const EVENT_COALESCE_MS = 1500;
+
+// Exponential backoff for provider-LEVEL failures (auth / offline / rate-limit):
+// without it a persistent API failure retries at the full check cadence — a tight
+// "failed on api … pending … attempting" storm that hammers the backend (and the
+// user's rate limit) forever. Base 30s, x2 per consecutive failure, capped at
+// 15min. A successful pass resets the streak. Manual syncs and FRESH local edits
+// bypass it (the user's explicit action / new work always gets a chance).
+const BACKOFF_BASE_MS = 30_000;
+const BACKOFF_MAX_MS = 15 * 60_000;
+
+/** Backoff duration for `consecutive` consecutive provider-level failures:
+ *  0 while healthy, doubling from the base, capped. Pure (unit-tested). */
+export function backoffMs(consecutive: number): number {
+  if (consecutive <= 0) return 0;
+  const ms = BACKOFF_BASE_MS * 2 ** (consecutive - 1);
+  return Math.min(ms, BACKOFF_MAX_MS);
+}
+
+/** Verdict of one check-only (remote-tip probe) pass — pure (unit-tested).
+ *  A probe pass has at most three meaningful shapes:
+ *  - "failure": some mapping could not REACH the remote — either its git
+ *    ls-remote threw (`probeFailed`) or its repo resolution failed with a
+ *    provider-level skip (auth 401/403/token-rejected, offline 429/5xx/network).
+ *    The endpoint is broken: the scheduler backs off and does NOT run a full
+ *    pass (which would just re-hit the failing endpoint).
+ *  - "changed": some reached mapping's tip moved past its baseline — a FULL pass
+ *    is required to consume it.
+ *  - "idle": every reached mapping's tip is unchanged. `reset` is true only when
+ *    at least one mapping actually reached the remote (a healthy, quiet signal
+ *    that clears any failure streak). If NO mapping reached the remote (all
+ *    skipped for a local reason — missing token, repo not found, no credential),
+ *    `reset` is false: nothing was proven, so a prior streak is neither cleared
+ *    nor extended. */
+export function probeVerdict(outcomes: Array<{
+  status: "ok" | "conflict" | "skipped" | "blocked";
+  reason?: string;
+  checkOnly?: boolean;
+  remoteChanged?: boolean;
+  probeFailed?: boolean;
+}>): { kind: "failure" } | { kind: "changed" } | { kind: "idle"; reset: boolean } {
+  const providerFail = (o: { status: string; reason?: string }): boolean =>
+    o.status === "skipped" && isProviderLevelFailure(o.reason);
+  if (outcomes.some((o) => o.probeFailed || providerFail(o))) return { kind: "failure" };
+  if (outcomes.some((o) => o.checkOnly && o.remoteChanged)) return { kind: "changed" };
+  const reached = outcomes.some((o) => o.checkOnly && !o.probeFailed);
+  return { kind: "idle", reset: reached };
+}
 
 /** Pure: is a set of (path, current stat) dirty against the snapshot recorded at the
  *  last completed pass? A file is "dirty" when it CANNOT be treated as unchanged —
@@ -154,6 +201,12 @@ export default class MugsPlugin extends Plugin {
   /** Epoch ms of the last remote-tip move observed by the cheap check-only poll
    *  (R05). The full pass that consumes it clears the flag via localWorkPending. */
   private lastRemoteChangedAt?: number;
+  /** Consecutive provider-level failures (auth/offline/rate-limit) — drives the
+   *  automatic backoff. Reset to 0 by any successful pass. */
+  private consecutiveProviderFailures = 0;
+  /** Epoch ms until which automatic full passes are suppressed by backoff after a
+   *  provider failure (undefined/absent = no backoff). */
+  private backoffUntil?: number;
   /** Last terminal status-bar state (synced/conflict/skipped/error/paused/idle) —
    *  what the bar restores to when the window becomes visible again. */
   private lastTerminalBarState?: BarState;
@@ -549,13 +602,26 @@ export default class MugsPlugin extends Plugin {
       const checkOutcomes = await this.performProbePass();
       this.syncInFlight = false;
       this.currentRunController = undefined;
-      // Any mapping whose remote tip moved (or whose probe was inconclusive):
-      // a full pass is required to consume it. Stamped + queued BEFORE the
-      // flush below so the follow-up runs immediately.
-      if (checkOutcomes.some((o) => o.checkOnly && o.remoteChanged)) {
+      const verdict = probeVerdict(checkOutcomes);
+      if (verdict.kind === "failure") {
+        // The endpoint is unreachable (ls-remote threw, or repo resolution got a
+        // 401/403/429/5xx/network). Do NOT run a full pass — it would just
+        // re-hit the failing endpoint. Back off so the cadence widens instead of
+        // looping every tick.
+        this.noteProviderFailure();
+      } else if (verdict.kind === "changed") {
+        // The remote tip actually moved: a full pass is required to consume it.
+        // Stamped + queued BEFORE the flush below so the follow-up runs
+        // immediately.
         this.lastRemoteChangedAt = Date.now();
         this.queuedSync = true;
+      } else if (verdict.reset) {
+        // Every reached mapping's tip is unchanged — the remote is reachable and
+        // idle: a clean outcome resets any failure streak.
+        this.noteProviderSuccess();
       }
+      // (idle + !reset: nothing reached the remote — neither a reset nor a
+      // failure; leave the streak/window untouched.)
       this.notifyUi();
       this.flushQueuedSync();
       return true;
@@ -607,11 +673,13 @@ export default class MugsPlugin extends Plugin {
         remoteCheckOnly: true,
       });
     } catch {
-      // The probe must never crash the scheduler: treat it as inconclusive so
-      // the follow-up full pass handles the actual sync (and reports errors).
+      // The probe must never crash the scheduler. A crash here means the probe
+      // path itself blew up (unexpected shape) — treat it as "remote unreachable"
+      // (back off), NOT as "remote moved" (which would force a full pass on the
+      // next tick and re-hit whatever is failing).
       return settings.mappings.map((m) => ({
         mappingId: m.id, label: m.label ?? m.id, status: "ok" as const,
-        kind: "idle" as const, checkOnly: true, remoteChanged: true,
+        kind: "idle" as const, checkOnly: true, remoteChanged: false, probeFailed: true,
       }));
     } finally {
       this.currentRunController = undefined;
@@ -695,6 +763,10 @@ export default class MugsPlugin extends Plugin {
       saveResult = { ok: false, reason: "load-error" };
       new Notice(`MUGS: could not persist sync state — ${err instanceof Error ? err.message : String(err)}`, 8000);
     }
+    // Backoff bookkeeping: a provider-level failure (auth/offline/rate-limit)
+    // widens the automatic retry window so a persistent API failure stops
+    // hammering the endpoint every tick; a clean outcome resets it.
+    this.recordPassOutcome(outcomes, syncThrown, mappingId);
     // Reporting + terminal state. All under the in-flight guard.
     if (syncThrown) {
       const msg = syncThrown instanceof Error ? syncThrown.message : String(syncThrown);
@@ -1348,7 +1420,19 @@ export default class MugsPlugin extends Plugin {
       return;
     }
     this.queuedSync = false;
-    if (eventTriggered || (await this.fullPassWarranted())) {
+    // A FRESH local edit (dirtySince) or an explicit event (manual "Sync now",
+    // network back online, settings changed) always gets a pass — backoff must
+    // never swallow the user's own action. Otherwise, while the provider-backoff
+    // window is active, skip BOTH the full pass and the cheap probe: the probe
+    // also talks to the endpoint (listRepos + ls-remote), so it would re-trigger
+    // the very failure we're backing off from, on every tick.
+    const backoffActive = this.backoffUntil !== undefined && Date.now() < this.backoffUntil;
+    const bypassBackoff = eventTriggered || this.dirtySince !== undefined;
+    if (backoffActive && !bypassBackoff) {
+      this.updateStatusBar("error");
+      return;
+    }
+    if (eventTriggered || bypassBackoff || (await this.fullPassWarranted())) {
       await this.runSync(true); // full pass: fetch + merge + commit/push
     } else {
       // Idle: the cheap remote-tip probe. It may escalate — a remote move stamps
@@ -1365,9 +1449,20 @@ export default class MugsPlugin extends Plugin {
    *  - startup uncertainty (first full pass after load must re-verify content);
    *  - a local `.obsidian/` file the config feature syncs changed since the
    *    last completed pass (Obsidian fires NO vault events for `.obsidian/`,
-   *    so this stat check is the only way a config edit reaches a pass). */
+   *    so this stat check is the only way a config edit reaches a pass).
+   *
+   *  Backoff interplay: after provider-level failures (auth/offline/rate-limit)
+   *  the automatic cadence backs off, and while it's active the durable signals
+   *  (pendingOps, conflicts, the remote-move flag, startup uncertainty, the
+   *  .obsidian stat check) no longer force a full pass — they already lost
+   *  against the same failing endpoint and would only restart the retry storm.
+   *  A FRESH vault edit (dirtySince) still bypasses backoff: the user's new
+   *  work always gets a chance, and a manual "Sync now" bypasses it entirely
+   *  (markManualSyncRun clears the window). */
   private async fullPassWarranted(): Promise<boolean> {
-    if (this.dirtySince !== undefined) return true;
+    const backoffActive = this.backoffUntil !== undefined && Date.now() < this.backoffUntil;
+    if (this.dirtySince !== undefined) return true; // fresh local work always runs
+    if (backoffActive) return false;
     if (this.lastRemoteChangedAt !== undefined) return true;
     if (this.startupUncertain) return true;
     const settings = this.store.getSettings();
@@ -1458,6 +1553,40 @@ export default class MugsPlugin extends Plugin {
       this.eventDebounceTimer = undefined;
       void this.tickSync(true);
     }, 0);
+  }
+
+  /** Increment the consecutive provider-failure streak and extend the backoff
+   *  window. A failure during an active window lengthens it (floored at the
+   *  window end) rather than resetting — a still-broken endpoint must not get a
+   *  fresh short retry. */
+  private noteProviderFailure(): void {
+    this.consecutiveProviderFailures += 1;
+    const now = Date.now();
+    const floor = this.backoffUntil !== undefined && this.backoffUntil > now ? this.backoffUntil : now;
+    this.backoffUntil = floor + backoffMs(this.consecutiveProviderFailures);
+  }
+
+  /** A clean outcome (reachable remote, or a successful pass) resets the streak
+   *  and clears the backoff window. */
+  private noteProviderSuccess(): void {
+    this.consecutiveProviderFailures = 0;
+    this.backoffUntil = undefined;
+  }
+
+  /** Classify a FULL pass's outcomes as a provider-level failure (→ back off) or
+   *  a clean outcome (→ reset). A pass is provider-failed when it threw, or when
+   *  EVERY mapped outcome is a provider skip of a retryable/auth kind (offline
+   *  429/5xx/network, or 401/403/token). Local-only problems (conflicts, blocked,
+   *  skipped "no credential"/"repo not found") do NOT count — they never hit the
+   *  network, so there is nothing to back off from. Per-mapping passes don't drive
+   *  the global cadence. */
+  private recordPassOutcome(outcomes: SyncOutcome[], syncThrown: unknown, mappingId?: string): void {
+    if (mappingId) return;
+    const skipped = outcomes.filter((o) => o.status === "skipped");
+    const providerFail = (o: SyncOutcome): boolean => isProviderLevelFailure(o.reason);
+    const failed = syncThrown !== null || (outcomes.length > 0 && skipped.length === outcomes.length && skipped.every(providerFail));
+    if (failed) this.noteProviderFailure();
+    else this.noteProviderSuccess();
   }
 
   /** Call after applying runtime settings; resume catches up without waiting for the poll. */

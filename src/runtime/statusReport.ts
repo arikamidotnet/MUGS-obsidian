@@ -70,6 +70,29 @@ export function classifySkipReason(reason: string | undefined): ReportKind {
   return "skipped";
 }
 
+/** True when a skip reason indicates the request actually REACHED the provider
+ *  and was rejected (401/403, remote git auth denial), or the network itself
+ *  failed (429/5xx/timeout/unreachable) — the cases worth backing off on. Local
+ *  credential gaps ("missing token", "session expired", "token missing on this
+ *  device", "locked", "no credential") and non-network skips ("repo not found",
+ *  "no baseline") never reached the provider, so retrying them is free and they
+ *  must not trigger backoff (a restored keychain/refreshed grant then recovers
+ *  on the very next probe, not after a backoff window). */
+export function isProviderLevelFailure(reason: string | undefined): boolean {
+  const kind = classifySkipReason(reason);
+  if (kind === "offline") return true; // 429/5xx/timeout/network/5xx
+  if (kind !== "auth") return false;
+  const r = (reason ?? "").toLowerCase();
+  // Remote-rejection evidence only (same markers buildStatusReport uses to tell
+  // "rejected by remote" from "locally missing"):
+  return (
+    /(api|github|gitlab) (401|403)\b/.test(r) ||
+    r.includes("access denied") ||
+    r.includes("authentication failed") ||
+    r.includes("token rejected")
+  );
+}
+
 /** Build the aggregate report for one completed pass. */
 export function buildStatusReport(opts: {
   outcomes: SyncOutcome[];

@@ -2,6 +2,31 @@
 
 Version highlights for each published GitHub release, newest first. Installable assets live on the [Releases page](https://github.com/arikamidotnet/MUGS-obsidian/releases).
 
+## 0.4.33 highlights
+
+- **Fix: "failed on api … pending … attempting" retry storm.** The 0.4.32
+  check cadence had no failure backoff: when the provider endpoint failed
+  (401/403/429/network) the idle check kept escalating into full sync passes on
+  every tick, each one hitting the API and re-arming the next. A persistent API
+  failure now triggers exponential backoff (30s → 1min → 2min … capped at
+  15min) that suppresses both the full pass and the remote check until it lapses.
+  A manual "Sync now" and any fresh local edit still bypass the backoff, so your
+  own actions always get a chance; a successful pass (or a probe that reaches an
+  idle remote) resets it immediately. Local credential gaps (missing token,
+  expired session, repo not found) never back off — they don't touch the network.
+- **Fix: the idle remote check no longer misreads an unreachable remote as a
+  remote change.** A failed probe now reports "remote unreachable" and backs off
+  instead of forcing a full pass that re-hits the same failing endpoint.
+- **Fix: the idle check self-heals a missing clone.** If the clone was deleted or
+  is dangling, the check escalates to a full pass (which re-clones) instead of
+  backing off forever.
+- **Obsidian config sync: enabled community/core plugin lists now share by
+  default.** `community-plugins.json` and `core-plugins.json` (which community
+  plugins / core plugins are turned on) are now vault-wide by default, so a new
+  device gets the same plugins enabled. Plugin per-file `data.json` stays local.
+  As before, every entry's scope is adjustable under Settings → MUGS →
+  Obsidian settings.
+
 ## 0.4.32 highlights
 
 - **Sync cadence: frequent remote checks, push only on change.** Automatic

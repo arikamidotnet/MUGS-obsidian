@@ -29,6 +29,11 @@ export const DEFAULT_OBSIDIAN_ENTRIES: ObsidianEntryPolicy[] = [
   { path: "templates", scope: "vault-wide" },
   // Per-plugin manifests are shared; each plugin's own data.json (any depth) stays local.
   { path: "plugins", scope: "vault-wide", excludes: ["**/data.json"] },
+  // The list of ENABLED community plugins (a JSON array of plugin ids) is team
+  // state — share it so a new device gets the same community plugins turned on.
+  { path: "community-plugins.json", scope: "vault-wide" },
+  // The map of ENABLED core plugins (corePluginId -> bool) is likewise team state.
+  { path: "core-plugins.json", scope: "vault-wide" },
 ];
 
 /** The classification returned when a top-level entry has no explicit policy. */

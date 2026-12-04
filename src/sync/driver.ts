@@ -52,6 +52,9 @@ export interface SyncOutcome {
   /** ADDITIVE (R05): for check-only outcomes — the remote tip moved (or the
    *  probe was inconclusive), so a FULL pass is warranted; false = idle. */
   remoteChanged?: boolean;
+  /** ADDITIVE (R05): for check-only outcomes — the probe itself failed
+   *  (remote unreachable). The caller should back off, NOT run a full pass. */
+  probeFailed?: boolean;
 }
 
 /** Options accepted by the injected provider factory (mirrors buildProvider). */
@@ -341,6 +344,7 @@ export async function syncAllMappings(deps: SyncDriverDeps, opts: SyncAllOptions
         record(outcome(mapping, "ok", {
           pull: "none", push: false, kind: "idle",
           checkOnly: true, remoteChanged: result.remoteChanged === true,
+          probeFailed: result.probeFailed === true,
           newRemoteSha: result.newRemoteSha,
         }));
         continue;
